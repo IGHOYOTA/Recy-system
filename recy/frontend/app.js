@@ -730,6 +730,19 @@ function authPage(type) {
     publicHeader() +
     `<main class="auth-layout"><section class="card"><p class="eyebrow">Your recycling journey</p><h1 class="section-gap">${title}</h1><p class="intro">${intro}</p><div data-error></div><form id="auth-form" data-type="${type}">${signup ? `<div class="field-row">${field("first_name", "First name", "text", 'required autocomplete="given-name" maxlength="100"')}${field("last_name", "Last name", "text", 'required autocomplete="family-name" maxlength="100"')}</div>` : ""}${signup || recover ? field("email", "Email", "email", 'required autocomplete="email"') : ""}${signup ? field("phone", "Phone number", "tel", 'required placeholder="+16045550123" autocomplete="tel"') + '<p class="supporting">Use your international country code. Verify your phone after confirming your email to enable phone login.</p>' : ""}${type === "login" ? field("identifier", "Email or verified phone", "text", 'required autocomplete="username"') : ""}${signup || reset ? field("password", reset ? "New password" : "Password", "password", `required minlength="8" maxlength="1024" autocomplete="${type === "login" ? "current-password" : "new-password"}"`) + `<button class="link" data-action="toggle-password" type="button">Show password</button>` : ""}${signup || reset ? field("confirm_password", "Confirm password", "password", 'required minlength="8" autocomplete="new-password"') : ""}${verify ? select("type", "Verification type", option("email", "Email confirmation") + option("recovery", "Password recovery") + option("phone_change", "Phone verification")) + field("contact", "Email or phone", "text", "required", verificationContact) + field("token", "Verification code", "text", 'required autocomplete="one-time-code" maxlength="300"') : ""}<div class="form-actions"><button class="button" type="submit">${signup ? "Create account" : recover ? "Send recovery instructions" : verify ? "Verify account" : reset ? "Save new password" : "Log in"} ${icon("arrow")}</button></div></form><p class="auth-switch">${signup ? 'Already have an account? <a class="link" href="#/login">Log in</a>' : type === "login" ? 'New to Recy? <a class="link" href="#/signup">Create account</a><br><br><a class="link" href="#/recover">Forgot password?</a>' : '<a class="link" href="#/login">Back to log in</a>'}</p>${signup ? '<p class="supporting">Bag rewards are credited after processing records accepted contents. Withdrawals start at $5 CAD with no fees.</p>' : ""}</section></main>` +
     publicFooter();
+  if (type === "login") {
+    const form = app.querySelector("#auth-form");
+    form.querySelector(".form-actions").insertAdjacentHTML(
+      "beforebegin",
+      field(
+        "password",
+        "Password",
+        "password",
+        'required minlength="8" maxlength="1024" autocomplete="current-password"',
+      ) +
+        '<button class="link" data-action="toggle-password" type="button">Show password</button>',
+    );
+  }
 }
 async function depositDetail(id) {
   const [s, bottles] = await Promise.all([
