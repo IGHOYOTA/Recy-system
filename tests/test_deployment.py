@@ -37,6 +37,17 @@ class WSGITests(unittest.TestCase):
         self.assertEqual(set(spec['paths']['/collection-sessions']), {'get'})
         self.assertNotIn('machineKey', spec['components']['securitySchemes'])
 
+    def test_self_hosted_qr_scanner_bundle_is_served_with_csp(self):
+        response = []
+        body = b''.join(application(
+            {'PATH_INFO': '/assets/scanner-lib.js', 'REQUEST_METHOD': 'GET'},
+            lambda status, headers: response.append((status, dict(headers)))))
+        status, headers = response[0]
+        self.assertTrue(status.startswith('200'))
+        self.assertIn('text/javascript', headers['Content-Type'])
+        self.assertIn("script-src 'self'", headers['Content-Security-Policy'])
+        self.assertGreater(len(body), 200_000)
+
     @patch.dict(os.environ, {'DATABASE_URL': ''})
     def test_hosted_backend_never_falls_back_to_sqlite(self):
         with self.assertRaisesRegex(RuntimeError, 'DATABASE_URL'):

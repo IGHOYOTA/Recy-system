@@ -52,7 +52,8 @@ def application(environ,start_response):
     request_id=str(uuid4())
     status,body=404,{'error':'Route not found'}
     extra=[]
-    assets={'/':'index.html','/assets/app.js':'app.js','/assets/api.js':'api.js','/assets/styles.css':'styles.css','/assets/mark.svg':'mark.svg'}
+    assets={'/':'index.html','/assets/app.js':'app.js','/assets/api.js':'api.js','/assets/scanner-lib.js':'scanner-lib.js',
+            '/assets/styles.css':'styles.css','/assets/mark.svg':'mark.svg'}
     if path in assets and method=='GET':
         name=assets[path]
         content=files('recy').joinpath('frontend/'+name).read_bytes()

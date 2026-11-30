@@ -1,4 +1,5 @@
 import { request, money, date, escape as e } from "./api.js";
+import { start as startBarcodeScanner } from "./scanner-lib.js";
 const app = document.querySelector("#app"),
   dialog = document.querySelector("#dialog");
 let me = null,
@@ -124,11 +125,14 @@ function modal(title, body, onSubmit) {
   }
 }
 function stopBagCamera() {
-  if (bagDrop?.timer) clearInterval(bagDrop.timer);
-  bagDrop?.stream?.getTracks().forEach((track) => track.stop());
+  if (bagDrop?.stopScanner) bagDrop.stopScanner();
   if (bagDrop) {
-    bagDrop.timer = null;
-    bagDrop.stream = null;
+    bagDrop.stopScanner = null;
+  }
+  const cameraButton = dialog.querySelector('[data-action="bag-camera-start"]');
+  if (cameraButton) {
+    cameraButton.disabled = false;
+    cameraButton.innerHTML = `Start camera ${icon("scan")}`;
   }
 }
 dialog.addEventListener("close", () => {
@@ -180,6 +184,8 @@ async function recordBagCode(value) {
   const code = String(value || "").trim().toUpperCase();
   if (!code || !bagDrop || bagDrop.busy || bagDrop.codes.includes(code)) return;
   if (bagDrop.codes.length >= bagDrop.expected) return;
+  if (!/^[A-Z0-9-]{4,80}$/.test(code))
+    throw new Error("This QR code does not contain a valid bag label. Scan the code printed on the issued bag label.");
   bagDrop.busy = true;
   try {
     await request(`/bag-drops/${bagDrop.id}/bags`, {
@@ -200,10 +206,9 @@ function bagDropScanner(session) {
     id: session.id,
     expected: session.expected_bag_count,
     codes: [],
-    stream: null,
-    timer: null,
+    lastDecodedValue: null,
+    stopScanner: null,
     busy: false,
-    detector: null,
   };
   dialog.innerHTML = `<div class="dialog-heading"><h2 id="dialog-title">Scan each bag label</h2><button class="close" data-action="close-dialog" aria-label="Close">×</button></div><p class="supporting">Scan all ${bagDrop.expected} unique, issued bag labels. Your drop-off is credited after processing records the accepted contents.</p><div data-error></div><div class="bag-camera"><video id="bag-camera" autoplay muted playsinline aria-label="Camera preview for bag barcode"></video><button class="button secondary" data-action="bag-camera-start">Start camera ${icon("scan")}</button></div><div class="bag-code-entry"><form id="bag-code-form">${field("code", "Bag label code", "text", 'required maxlength="80" autocomplete="off"')}<button class="button secondary" type="submit">Add scanned code</button></form></div><div id="bag-progress" class="bag-progress"></div><div class="form-actions"><button class="button" data-action="bag-drop-submit" disabled>Submit bag drop-off ${icon("arrow")}</button><button class="button danger" data-action="bag-drop-cancel">Cancel drop-off</button></div>`;
   dialog.showModal();
@@ -222,34 +227,37 @@ function bagDropScanner(session) {
   updateBagProgress();
 }
 async function startBagCamera() {
-  if (!bagDrop || !navigator.mediaDevices?.getUserMedia) {
+  if (!bagDrop || !window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
     throw new Error("Camera access is not available. Enter each label code below.");
   }
-  if (!("BarcodeDetector" in window)) {
-    throw new Error("Barcode scanning is not supported in this browser. Enter each label code below.");
+  const cameraButton = dialog.querySelector('[data-action="bag-camera-start"]');
+  if (cameraButton) {
+    cameraButton.disabled = true;
+    cameraButton.textContent = "Starting camera...";
   }
-  const supported = await BarcodeDetector.getSupportedFormats();
-  const formats = ["code_128", "code_39", "ean_13", "ean_8", "upc_a", "upc_e", "qr_code", "itf"]
-    .filter((format) => supported.includes(format));
-  if (!formats.length) throw new Error("No supported barcode formats are available. Enter each label code below.");
-  bagDrop.detector = new BarcodeDetector({ formats });
-  bagDrop.stream = await navigator.mediaDevices.getUserMedia({
-    audio: false,
-    video: { facingMode: { ideal: "environment" } },
-  });
   const video = dialog.querySelector("#bag-camera");
-  video.srcObject = bagDrop.stream;
-  await video.play();
-  bagDrop.timer = setInterval(async () => {
-    if (!bagDrop || bagDrop.busy || !video.videoWidth) return;
-    try {
-      const codes = await bagDrop.detector.detect(video);
-      if (codes[0]?.rawValue) await recordBagCode(codes[0].rawValue);
-    } catch (error) {
-      const target = dialog.querySelector("[data-error]");
-      if (target) target.innerHTML = errorHTML(error);
+  const activeDrop = bagDrop;
+  try {
+    const stopScanner = await startBarcodeScanner(video, (value) => {
+      if (bagDrop !== activeDrop) return;
+      const normalized = String(value || "").trim().toUpperCase();
+      if (!normalized || normalized === bagDrop?.lastDecodedValue) return;
+      if (bagDrop) bagDrop.lastDecodedValue = normalized;
+      recordBagCode(value).catch((error) => errorMessage(error, dialog));
+    });
+    if (bagDrop !== activeDrop || !dialog.open) {
+      stopScanner();
+      return;
     }
-  }, 300);
+    bagDrop.stopScanner = stopScanner;
+    if (cameraButton) {
+      cameraButton.disabled = false;
+      cameraButton.textContent = "Scanning labels...";
+    }
+  } catch (error) {
+    stopBagCamera();
+    throw error;
+  }
 }
 async function submitBagDrop() {
   if (!bagDrop || bagDrop.codes.length !== bagDrop.expected) return;

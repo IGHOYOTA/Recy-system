@@ -72,7 +72,8 @@ class BrowserPortalTests(unittest.TestCase):
         self.assertEqual(self.request('/api/v1/payouts?from=2030-01-01&to=2020-01-01',token='user')[0],400)
 
     def test_public_frontend_and_assets_have_csp_and_no_secrets(self):
-        for path,mime in [('/','text/html'),('/assets/app.js','text/javascript'),('/assets/styles.css','text/css')]:
+        for path,mime in [('/','text/html'),('/assets/app.js','text/javascript'),
+                  ('/assets/scanner-lib.js','text/javascript'),('/assets/styles.css','text/css')]:
             response=[]
             result=b''.join(application({'PATH_INFO':path,'REQUEST_METHOD':'GET'},lambda status,headers:response.append((status,dict(headers)))))
             self.assertTrue(response[0][0].startswith('200'))
