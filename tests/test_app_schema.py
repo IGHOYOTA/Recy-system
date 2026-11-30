@@ -67,28 +67,21 @@ class ApplicationSchemaTests(unittest.TestCase):
         c.execute('UPDATE app.payout_requests SET reserve_transaction_id=%s WHERE id=%s',(tx,payout))
         return payout
 
-    def start_session(self,c):
-        login=c.execute('INSERT INTO app.machine_logins(user_id,machine_id,supabase_auth_session_id) VALUES (%s,%s,%s) RETURNING id',
-                        (self.user,self.machine,uuid4())).fetchone()['id']
-        return c.execute('INSERT INTO app.collection_sessions(user_id,machine_id,machine_login_id,reward_rate_id) VALUES (%s,%s,%s,%s) RETURNING id',
-                         (self.user,self.machine,login,self.rate)).fetchone()['id']
-
-    def test_migration_is_repeatable_and_keeps_registry_checkpoints(self):
-        with self.db.connect() as c:
-            c.execute("INSERT INTO recy.scrape_state VALUES (1,'existing','2026-10-25T00:00:00+00:00')")
-            c.execute("INSERT INTO recy.scrape_pages VALUES ('page2516','saved')")
+    def test_migration_is_repeatable_and_removes_registry_storage(self):
         self.assertEqual(self.db.migrate()['applied'],[])
         with self.db.connect() as c:
             self.assertEqual(c.execute('SELECT count(*) AS n FROM app.reward_rates').fetchone()['n'],1)
-            self.assertEqual(c.execute('SELECT html FROM recy.scrape_pages').fetchone()['html'],'saved')
-            self.assertEqual(c.execute("SELECT count(*) AS n FROM pg_tables WHERE schemaname='app'").fetchone()['n'],36)
+            self.assertEqual(c.execute("SELECT count(*) AS n FROM pg_tables WHERE schemaname='app'").fetchone()['n'],39)
+            self.assertIsNone(c.execute("SELECT to_regclass('recy.registered_products') AS name").fetchone()['name'])
+            self.assertIsNone(c.execute("SELECT to_regclass('recy.scrape_pages') AS name").fetchone()['name'])
+            self.assertIsNotNone(c.execute("SELECT to_regclass('recy.schema_migrations') AS name").fetchone()['name'])
 
     def test_migration_plan_and_checksum_protect_applied_history(self):
-        from recy.source import SourceError
+        from recy.postgres import MigrationError
         self.assertEqual(self.db.migrate(plan=True)['pending'],[])
         with self.db.connect() as c:
             c.execute("UPDATE recy.schema_migrations SET checksum='invalid' WHERE version='002_application_schema.sql'")
-        with self.assertRaisesRegex(SourceError,'checksum mismatch'):
+        with self.assertRaisesRegex(MigrationError,'checksum mismatch'):
             self.db.migrate()
         self.assertEqual(self.balance(),(700,0))
 
@@ -179,72 +172,12 @@ class ApplicationSchemaTests(unittest.TestCase):
             with self.db.connect() as c:
                 c.execute("INSERT INTO app.payout_requests(user_id,wallet_id,destination_email,amount_cents,request_idempotency_key,request_hash) VALUES (%s,%s,'test@example.com',500,'wrong-owner','hash')",(self.staff,self.wallet))
 
-    def test_only_submission_ends_session_and_schedules_logout(self):
-        with self.db.connect() as c:s=self.start_session(c)
+    def test_bag_drop_tables_are_private_and_processing_columns_exist(self):
         with self.db.connect() as c:
-            # No database timeout closes the session, however old its last scan is.
-            c.execute("UPDATE app.collection_sessions SET last_scan_at=now()-interval '1 hour' WHERE id=%s",(s,))
-            self.assertEqual(c.execute('SELECT collection_status FROM app.collection_sessions WHERE id=%s',(s,)).fetchone()['collection_status'],'active')
-            c.execute("INSERT INTO app.session_submissions(session_id,machine_id,idempotency_key,request_hash,claimed_accepted_count,claimed_rejected_count,final_sequence_no,machine_end_event_id,end_reason,expected_attempt_count,manifest_hash) VALUES (%s,%s,'end','hash',0,0,0,%s,'inactivity',0,'manifest')",(s,self.machine,uuid4()))
-        with self.db.connect() as c:
-            row=c.execute('SELECT * FROM app.collection_sessions WHERE id=%s',(s,)).fetchone()
-            self.assertEqual(row['collection_status'],'submitted')
-            self.assertEqual((row['credit_due_at']-row['ended_at']).total_seconds(),60)
-            login=c.execute('SELECT * FROM app.machine_logins WHERE id=%s',(row['machine_login_id'],)).fetchone()
-            self.assertEqual(login['logout_status'],'revocation_pending')
-            self.assertIsNotNone(login['backend_closed_at'])
-            self.assertEqual(c.execute('SELECT count(*) AS n FROM app.work_jobs').fetchone()['n'],2)
-
-    def test_test_machine_cannot_create_creditable_session(self):
-        with self.db.connect() as c:c.execute("UPDATE app.machines SET operating_mode='test' WHERE id=%s",(self.machine,))
-        with self.assertRaises(self.pg.errors.CheckViolation):
-            with self.db.connect() as c:self.start_session(c)
-
-    def test_empty_session_finalizes_only_after_validated_submission(self):
-        with self.db.connect() as c:s=self.start_session(c)
-        with self.assertRaises(self.pg.errors.CheckViolation):
-            with self.db.connect() as c:
-                c.execute("UPDATE app.collection_sessions SET reconciliation_status='no_credit',accepted_count=0,rejected_count=0,reward_total_cents=0,reconciled_at=now() WHERE id=%s",(s,))
-        with self.db.connect() as c:
-            c.execute("INSERT INTO app.session_submissions(session_id,machine_id,idempotency_key,request_hash,claimed_accepted_count,claimed_rejected_count,final_sequence_no,machine_end_event_id,end_reason,expected_attempt_count,manifest_hash,status,validated_at) VALUES (%s,%s,'empty','hash',0,0,0,%s,'inactivity',0,'manifest','validated',now())",(s,self.machine,uuid4()))
-            c.execute("UPDATE app.collection_sessions SET reconciliation_status='no_credit',accepted_count=0,rejected_count=0,reward_total_cents=0,reconciled_at=now() WHERE id=%s",(s,))
-        self.assertEqual(self.balance(),(700,0))
-
-    def test_no_new_bottle_can_be_invented_after_submission(self):
-        with self.db.connect() as c:
-            s=self.start_session(c)
-            c.execute("INSERT INTO app.session_submissions(session_id,machine_id,idempotency_key,request_hash,claimed_accepted_count,claimed_rejected_count,final_sequence_no,machine_end_event_id,end_reason,expected_attempt_count,manifest_hash) VALUES (%s,%s,'end','hash',0,0,0,%s,'inactivity',0,'manifest')",(s,self.machine,uuid4()))
-        with self.assertRaises(self.pg.errors.CheckViolation):
-            with self.db.connect() as c:
-                c.execute("INSERT INTO app.bottle_events(machine_event_id,session_id,user_id,machine_id,sequence_no,upc,eligibility_status,status,reason_code,observed_at,payload_hash) VALUES (%s,%s,%s,%s,1,'001234567890','ineligible','rejected','not_registered',now(),'hash')",
-                          (uuid4(),s,self.user,self.machine))
-
-    def test_captured_bottles_credit_seven_cents_each_with_repeated_upc(self):
-        with self.db.connect() as c:
-            s=self.start_session(c)
-            sync=c.execute("INSERT INTO recy.sync_runs(started_at,completed_at,source_url,pages,added,removed,total,headers) VALUES ('2026-10-25T00:00:00+00:00','2026-10-25T00:00:01+00:00','test',1,1,0,1,'[\"UPC\"]') RETURNING id").fetchone()['id']
-            event_ids=[uuid4(),uuid4()]
-            for seq,event in enumerate(event_ids,1):
-                c.execute("""INSERT INTO app.bottle_events(machine_event_id,session_id,user_id,machine_id,sequence_no,upc,
-                    eligibility_status,status,reason_code,registry_sync_run_id,capture_event_id,captured_at,
-                    observed_at,decided_at,reward_cents,payload_hash)
-                    VALUES (%s,%s,%s,%s,%s,'001234567890','eligible','accepted','registered',%s,%s,now(),now(),now(),7,'test')""",
-                          (event,s,self.user,self.machine,seq,sync,uuid4()))
-            c.execute("""INSERT INTO app.session_submissions(session_id,machine_id,idempotency_key,request_hash,
-                claimed_accepted_count,claimed_rejected_count,final_sequence_no,machine_end_event_id,end_reason,
-                expected_attempt_count,manifest_hash,sealed_machine_event_ids,status,validated_at)
-                VALUES (%s,%s,'two-bottles','hash',2,0,2,%s,'inactivity',2,'manifest',%s,'validated',now())""",
-                      (s,self.machine,uuid4(),event_ids))
-            tx=self.post(c,'session_credit','session:'+str(s),[(self.available,14),(self.platform,-14)],session=s)
-            c.execute("""UPDATE app.collection_sessions SET reconciliation_status='posted',accepted_count=2,
-                rejected_count=0,reward_total_cents=14,credit_transaction_id=%s,credit_posted_at=now(),
-                reconciled_at=now() WHERE id=%s""",(tx,s))
-        self.assertEqual(self.balance(),(714,0))
-        with self.assertRaises(self.pg.errors.UniqueViolation):
-            with self.db.connect() as c:
-                self.post(c,'session_credit','duplicate-credit',[(self.available,14),(self.platform,-14)],session=s)
-        with self.assertRaises(self.pg.errors.CheckViolation):
-            with self.db.connect() as c:c.execute("UPDATE app.bottle_events SET status='rejected',reward_cents=0 WHERE session_id=%s",(s,))
+            self.assertTrue(c.execute("SELECT relrowsecurity FROM pg_class WHERE oid='app.bag_drop_sessions'::regclass").fetchone()['relrowsecurity'])
+            self.assertTrue(c.execute("SELECT relrowsecurity FROM pg_class WHERE oid='app.bag_labels'::regclass").fetchone()['relrowsecurity'])
+            columns={r['column_name'] for r in c.execute("SELECT column_name FROM information_schema.columns WHERE table_schema='app' AND table_name='bag_drop_items'")}
+            self.assertTrue({'label_code','accepted_count','rejected_count','processed_by','processed_at'}<=columns)
 
     def test_reward_rate_and_period_are_protected(self):
         with self.assertRaises(self.pg.errors.CheckViolation):

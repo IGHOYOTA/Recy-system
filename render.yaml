@@ -11,8 +11,6 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.8
-      - key: RECY_REQUIRE_POSTGRES
-        value: "1"
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_PUBLISHABLE_KEY
@@ -25,5 +23,3 @@ services:
         value: ""
       - key: DATABASE_URL
         sync: false
-      - key: RECY_API_KEY
-        generateValue: true

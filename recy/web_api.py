@@ -1,8 +1,5 @@
-"""Versioned JSON API router for users, machines, and back-office staff."""
-import json
+"""Versioned JSON API router for customers and back-office staff."""
 from uuid import uuid4
-
-from psycopg.types.json import Jsonb
 
 from .app_service import AppService
 from .auth import SupabaseAuth
@@ -47,27 +44,19 @@ class ApplicationAPI:
         require(parts,'Route not found',404,'not_found')
         if parts[0]=='auth':return self.auth_route(method,parts[1:],environ,body)
         if parts[0]=='admin':return self.admin_route(method,parts[1:],environ,body)
-        if parts[0]=='machines' and method=='POST':
-            machine=self.service.machine(environ.get('HTTP_X_MACHINE_KEY'))
-            if parts==['machines','heartbeat']:
-                with self.service.db.connect() as c:
-                    c.execute('UPDATE app.machines SET last_seen_at=now(),last_heartbeat_at=now(),firmware_version=coalesce(%s,firmware_version) WHERE id=%s',
-                              (text(body['firmware_version'],'firmware_version',100) if 'firmware_version' in body else None,machine['machine_id']))
-                    capacity=c.execute('SELECT capacity_cycle_id,accepted_since_evacuation,fill_status FROM app.machine_capacity WHERE id=%s',(machine['machine_id'],)).fetchone()
-                return 200,dict(capacity,status='ok')
-            if parts==['machines','fill-reports']:
-                from .operations import OperationsAPI
-                return OperationsAPI(self).fill_report(machine,body)
-            if parts==['machines','sync-batches']:return self.sync_batch(machine,body)
+        if parts[0]=='machines':raise APIError(404,'not_found','Machine API is retired')
         if parts[0]=='collection-sessions':return self.collection_route(method,parts[1:],environ,body)
+        if parts[0]=='bag-drops':return self.bag_drop_route(method,parts[1:],environ,body)
         profile,user,sid=self.principal(environ,recent=(method!='GET' and parts[0]=='payouts'))
         if parts==['me','summary'] and method=='GET':
             with self.service.db.connect() as c:
                 return 200,c.execute('''SELECT
-                    (SELECT count(*) FROM app.bottle_events WHERE user_id=%s AND status='accepted') AS accepted_bottles,
-                    (SELECT count(*) FROM app.collection_sessions WHERE user_id=%s AND ended_at IS NOT NULL) AS completed_sessions,
+                    (SELECT count(*) FROM app.bottle_events WHERE user_id=%s AND status='accepted')+
+                    (SELECT coalesce(sum(accepted_content_count),0) FROM app.bag_drop_sessions WHERE user_id=%s) AS accepted_bottles,
+                    (SELECT count(*) FROM app.collection_sessions WHERE user_id=%s AND ended_at IS NOT NULL)+
+                    (SELECT count(*) FROM app.bag_drop_sessions WHERE user_id=%s AND status IN ('submitted','credited','no_credit')) AS completed_sessions,
                     (SELECT coalesce(sum(amount_cents),0) FROM app.payout_requests WHERE user_id=%s AND status='paid') AS paid_withdrawals_cents''',
-                    (profile['id'],profile['id'],profile['id'])).fetchone()
+                    (profile['id'],profile['id'],profile['id'],profile['id'],profile['id'])).fetchone()
         if parts==['me']:
             if method=='GET':
                 from .operations import OperationsAPI
@@ -100,12 +89,13 @@ class ApplicationAPI:
                       coalesce(sum(e.amount_cents) FILTER (WHERE a.purpose='user_available'),0) AS available_delta_cents,
                       coalesce(sum(e.amount_cents) FILTER (WHERE a.purpose='user_reserved'),0) AS reserved_delta_cents,
                       (SELECT r.session_id FROM app.deposit_reviews r JOIN app.wallet_adjustments j ON j.id=r.adjustment_id
-                       WHERE j.ledger_transaction_id=t.id) AS review_session_id
+                       WHERE j.ledger_transaction_id=t.id) AS review_session_id,
+                      (SELECT j.bag_drop_session_id FROM app.wallet_adjustments j WHERE j.ledger_transaction_id=t.id) AS bag_drop_session_id
                     FROM app.ledger_entries e JOIN app.ledger_accounts a ON a.id=e.account_id
                     JOIN app.wallets w ON w.id=a.wallet_id JOIN app.ledger_transactions t ON t.id=e.transaction_id
                     WHERE w.user_id=%s GROUP BY t.id), balances AS (
                       SELECT *,sum(available_delta_cents) OVER (ORDER BY created_at,id) AS available_after_cents FROM activity)
-                    SELECT id,kind,created_at,coalesce(session_id,review_session_id) AS session_id,payout_id,
+                    SELECT id,kind,created_at,coalesce(session_id,review_session_id) AS session_id,bag_drop_session_id,payout_id,
                       available_delta_cents,reserved_delta_cents,available_after_cents FROM balances WHERE true'''+where+
                     ' ORDER BY created_at DESC,id DESC LIMIT %s OFFSET %s',[profile['id']]+args+[limit,offset]).fetchall(),'limit':limit,'offset':offset}
         if parts[0]=='payouts':
@@ -164,20 +154,12 @@ class ApplicationAPI:
             return 202,{'message':'Check your email to complete signup, then sign in and verify your phone.',
                         'next_steps':['confirm_email','login','link_phone','verify_phone']}
         if action=='login':
-            machine=self.service.machine(environ['HTTP_X_MACHINE_KEY']) if environ.get('HTTP_X_MACHINE_KEY') else None
+            require(not environ.get('HTTP_X_MACHINE_KEY'),'Machine API is retired',404,'not_found')
             identity=text(body.get('identifier') or body.get('email') or body.get('phone'),'identifier',254)
             identity=email(identity) if '@' in identity else phone(identity)
             result=self.auth.login(identity,password(body.get('password')))
             token=result.get('access_token')
             require(token,'Authentication failed',401,'auth_failed')
-            if machine:
-                user,auth_id,sid=self.auth.verify_user(token)
-                profile=self.service.profile(user)
-                # Exchange the login for a collection-only binding. No Supabase token goes to the kiosk.
-                self.auth.logout(token)
-                session=self.service.start_session(profile,machine,sid,idempotency(environ))
-                return 200,{'user_id':profile['id'],'full_name':profile['full_name'],
-                            'session_id':session['id'],'session':session,'auth_scope':'machine_collection_only'}
             profile,user,sid=self.service.user_principal(self.auth,token)
             return 200,{k:result.get(k) for k in ('access_token','refresh_token','expires_in','token_type')} | {'user':profile}
         if action=='refresh':
@@ -215,9 +197,7 @@ class ApplicationAPI:
         raise APIError(404,'not_found','Auth route not found')
 
     def collection_route(self,method,parts,environ,body):
-        if not parts and method=='POST':
-            require(environ.get('HTTP_X_MACHINE_KEY'),'Machine credential required',401,'machine_unauthorized')
-            return self.auth_route('POST',['login'],environ,body)
+        if method=='POST':raise APIError(404,'not_found','Machine collection API is retired')
         if not parts and method=='GET':
             profile,user,sid=self.principal(environ)
             limit,offset=self.pagination(environ)
@@ -232,10 +212,9 @@ class ApplicationAPI:
                     [profile['id']]+args+[limit,offset]).fetchall(),'limit':limit,'offset':offset}
         require(parts,'Route not found',404,'not_found')
         if method=='GET':
-            machine=self.service.machine(environ['HTTP_X_MACHINE_KEY']) if environ.get('HTTP_X_MACHINE_KEY') else None
-            profile=None if machine else self.principal(environ)[0]
+            profile=self.principal(environ)[0]
             with self.service.db.connect() as c:
-                s=self.service.session(c,parts[0],machine_id=machine['machine_id'] if machine else None,user_id=profile['id'] if profile else None)
+                s=self.service.session(c,parts[0],user_id=profile['id'])
                 if len(parts)==1:
                     review=c.execute('SELECT resolution AS review_resolution,amount_cents AS review_amount_cents,resolved_at AS review_resolved_at FROM app.deposit_reviews WHERE session_id=%s',(s['id'],)).fetchone()
                     if review:s.update(review)
@@ -244,40 +223,37 @@ class ApplicationAPI:
                     limit,offset=self.pagination(environ)
                     return 200,{'items':c.execute('SELECT * FROM app.bottle_events WHERE session_id=%s ORDER BY sequence_no LIMIT %s OFFSET %s',
                                                  (s['id'],limit,offset)).fetchall(),'limit':limit,'offset':offset}
-        machine=self.service.machine(environ.get('HTTP_X_MACHINE_KEY'))
-        if method=='POST' and len(parts)==2:
-            if parts[1]=='bottles':return 201,self.service.add_bottle(machine,parts[0],body)
-            if parts[1]=='submit':return 200,self.service.submit(machine,parts[0],body,idempotency(environ))
-        if method=='POST' and len(parts)==4 and parts[1]=='bottles' and parts[3]=='capture':
-            return 200,self.service.capture(machine,parts[0],parts[2],body)
         raise APIError(404,'not_found','Collection route not found')
 
-    def sync_batch(self,machine,body):
-        sid=identifier(body.get('session_id'),'session_id')
-        batch=identifier(body.get('device_batch_id'),'device_batch_id')
-        events=body.get('bottles')
-        require(isinstance(events,list) and 1<=len(events)<=500,'bottles must contain 1–500 existing attempts')
-        boot=identifier(body.get('machine_boot_id'),'machine_boot_id')
-        with self.service.db.connect() as c:
-            c.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,0))',('batch:'+str(machine['machine_id'])+':'+str(batch),))
-            require(c.execute('SELECT id FROM app.collection_sessions WHERE id=%s AND machine_id=%s',(sid,machine['machine_id'])).fetchone(),
-                    'Session not found',404,'not_found')
-            prior=c.execute('SELECT * FROM app.machine_sync_batches WHERE machine_id=%s AND device_batch_id=%s',(machine['machine_id'],batch)).fetchone()
-            if prior:
-                require(prior['payload_hash']==digest(body),'Batch conflicts with original',409,'batch_conflict')
-                return 200,prior
-            # Each acknowledgement is independently durable. The batch lock serializes conflicting retries.
-            for item in events:
-                require(isinstance(item,dict),'Every batch item must be an object')
-                self.service.add_bottle(machine,sid,item)
-                if item.get('status') in ('accepted','rejected'):
-                    self.service.capture(machine,sid,item['machine_event_id'],item)
-            return 200,c.execute('''INSERT INTO app.machine_sync_batches(machine_id,machine_boot_id,session_id,device_batch_id,
-                payload_hash,first_sequence_no,last_sequence_no,status,applied_at,acknowledged_at)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,'applied',now(),now()) ON CONFLICT (machine_id,device_batch_id)
-                DO UPDATE SET acknowledged_at=app.machine_sync_batches.acknowledged_at RETURNING *''',
-                (machine['machine_id'],boot,sid,batch,digest(body),
-                 min(x['sequence_no'] for x in events),max(x['sequence_no'] for x in events))).fetchone()
+    def bag_drop_route(self,method,parts,environ,body):
+        profile,_,_=self.principal(environ)
+        if not parts and method=='POST':
+            return 201,self.service.start_bag_drop(profile['id'],body,idempotency(environ))
+        if not parts and method=='GET':
+            limit,offset=self.pagination(environ)
+            from .listing import filters
+            where,args=filters(environ,'created_at','status')
+            with self.service.db.connect() as c:
+                return 200,{'items':c.execute('''SELECT s.*,
+                    (SELECT count(*) FROM app.bag_drop_items i WHERE i.session_id=s.id) AS scanned_bag_count
+                    FROM app.bag_drop_sessions s WHERE s.user_id=%s'''+where+
+                    ' ORDER BY s.created_at DESC,s.id DESC LIMIT %s OFFSET %s',
+                    [profile['id']]+args+[limit,offset]).fetchall(),'limit':limit,'offset':offset}
+        require(parts,'Route not found',404,'not_found')
+        if method=='GET' and len(parts)==1:
+            with self.service.db.connect() as c:
+                row=c.execute('SELECT * FROM app.bag_drop_sessions WHERE id=%s AND user_id=%s',
+                              (identifier(parts[0],'session_id'),profile['id'])).fetchone()
+                require(row is not None,'Bag drop-off not found',404,'not_found')
+                row['bags']=c.execute('''SELECT label_code,scanned_at,accepted_count,rejected_count,processed_at
+                    FROM app.bag_drop_items WHERE session_id=%s ORDER BY scanned_at,label_code''',
+                                      (row['id'],)).fetchall()
+                return 200,row
+        if method=='POST' and len(parts)==2:
+            if parts[1]=='bags':return 201,self.service.scan_bag_label(profile['id'],parts[0],body)
+            if parts[1]=='submit':return 200,self.service.submit_bag_drop(profile['id'],parts[0])
+            if parts[1]=='cancel':return 200,self.service.cancel_bag_drop(profile['id'],parts[0])
+        raise APIError(404,'not_found','Bag drop-off route not found')
 
     def support_route(self,method,parts,environ,body,profile):
         with self.service.db.connect() as c:
@@ -295,7 +271,7 @@ class ApplicationAPI:
                 category=body.get('category')
                 require(category in ('missing_credit','bottle_dispute','payout_problem','account_recovery'),'Invalid support category')
                 references={}
-                for field,table in (('session_id','collection_sessions'),('bottle_event_id','bottle_events'),('payout_id','payout_requests')):
+                for field,table in (('session_id','collection_sessions'),('bottle_event_id','bottle_events'),('payout_id','payout_requests'),('bag_drop_session_id','bag_drop_sessions')):
                     references[field]=identifier(body[field],field) if body.get(field) else None
                     if references[field]:
                         require(c.execute('SELECT id FROM app.'+table+' WHERE id=%s AND user_id=%s',(references[field],profile['id'])).fetchone(),
@@ -309,7 +285,7 @@ class ApplicationAPI:
 
     def admin_route(self,method,parts,environ,body):
         require(parts,'Route not found',404,'not_found')
-        if parts[0] in ('deposit-reviews','fleet','overview','depots','evacuations','team','audit-events'):
+        if parts[0] in ('deposit-reviews','bag-drops','bag-labels','fleet','overview','depots','evacuations','team','audit-events'):
             from .operations import OperationsAPI
             return OperationsAPI(self).dispatch(method,parts,environ,body)
         administrator=parts[0] in ('machines','staff-roles','wallet-adjustments')
@@ -317,7 +293,7 @@ class ApplicationAPI:
         with self.service.db.connect() as c:
             if parts==['operations'] and method=='GET':
                 return 200,{name:c.execute('SELECT * FROM app.'+name+' LIMIT 100').fetchall()
-                            for name in ('wallet_liabilities','session_credit_sla','payout_processing_sla','machine_health','registry_health')}
+                            for name in ('wallet_liabilities','session_credit_sla','payout_processing_sla','machine_health')}
             if parts[0]=='collection-sessions':
                 if len(parts)==1 and method=='GET':
                     limit,offset=self.pagination(environ)

@@ -1,8 +1,9 @@
 """Audited deposit decisions, physical capacity and evacuation custody workflows."""
+import re
 from datetime import timedelta
 from uuid import uuid4
 
-from .http_support import identifier, integer, require, text, timestamp, utcnow
+from .http_support import digest, identifier, integer, require, text, timestamp, utcnow
 
 OPERATIONS_ROLES = ('administrator', 'operations_reviewer')
 
@@ -27,6 +28,12 @@ class OperationsAPI:
         if group == 'deposit-reviews':
             require(operational, 'Deposit review permission required', 403, 'forbidden')
             return self.reviews(profile, roles, method, parts[1:], environ, body)
+        if group == 'bag-drops':
+            require(operational, 'Bag drop-off review permission required', 403, 'forbidden')
+            return self.bag_drops(profile, roles, method, parts[1:], environ, body)
+        if group == 'bag-labels':
+            require('administrator' in roles, 'Administrator required', 403, 'forbidden')
+            return self.bag_labels(profile, method, parts[1:], environ, body)
         if group in ('fleet', 'overview', 'team', 'audit-events'):
             require(operational, 'Operations permission required', 403, 'forbidden')
             require(method == 'GET', 'Use GET', 405, 'method_not_allowed')
@@ -140,6 +147,128 @@ class OperationsAPI:
             self.service.remember(c,'staff',profile['id'],operation,key,body,'deposit_review',result['id'])
             self.service.audit(c,'staff',profile['id'],'deposit_review_'+parts[1],'collection_session',session['id'],{'resolution':result['resolution'],'amount_cents':result['amount_cents']})
             return 200,result
+
+    def bag_drops(self, profile, roles, method, parts, environ, body):
+        from .web_api import idempotency
+        with self.service.db.connect() as c:
+            if method=='GET' and not parts:
+                limit,offset=self.api.pagination(environ)
+                status=environ.get('QUERY_STRING','')
+                from urllib.parse import parse_qs
+                selected=parse_qs(status).get('status',['submitted'])[0]
+                require(selected in ('submitted','credited','no_credit','all'),'Invalid bag drop-off status')
+                where='' if selected=='all' else ' AND s.status=%s'
+                args=[] if selected=='all' else [selected]
+                return 200,{'items':c.execute('''SELECT s.id AS session_id,s.user_id,s.expected_bag_count,s.status,
+                    s.reward_amount_cents,s.accepted_content_count,s.rejected_content_count,s.created_at,s.submitted_at,s.processed_at,
+                    p.first_name||' '||p.last_name AS full_name,
+                    (SELECT count(*) FROM app.bag_drop_items i WHERE i.session_id=s.id) AS scanned_bag_count
+                    FROM app.bag_drop_sessions s JOIN app.profiles p ON p.id=s.user_id WHERE true'''+where+
+                    ' ORDER BY (s.status=\'submitted\') DESC,s.created_at DESC,s.id LIMIT %s OFFSET %s',
+                    args+[limit,offset]).fetchall(),'limit':limit,'offset':offset,'status':selected}
+            if method=='GET' and len(parts)==1:
+                session=c.execute('''SELECT s.*,p.first_name||' '||p.last_name AS full_name
+                    FROM app.bag_drop_sessions s JOIN app.profiles p ON p.id=s.user_id WHERE s.id=%s''',
+                    (identifier(parts[0]),)).fetchone()
+                require(session is not None,'Bag drop-off not found',404,'not_found')
+                session['bags']=c.execute('''SELECT label_code,scanned_at,accepted_count,rejected_count,processed_at
+                    FROM app.bag_drop_items WHERE session_id=%s ORDER BY scanned_at,label_code''',
+                                           (session['id'],)).fetchall()
+                return 200,session
+            require(method=='POST' and len(parts)==2 and parts[1]=='processing',
+                    'Route not found',404,'not_found')
+            require('administrator' in roles,'Administrator required to post processing counts and credit rewards',403,'forbidden')
+            require(set(body)=={'bags'},'Processing data must contain only bags')
+            items=body.get('bags')
+            require(isinstance(items,list) and 1<=len(items)<=100,'bags must contain 1–100 processed bag records')
+            normalized=[]
+            seen=set()
+            for item in items:
+                require(isinstance(item,dict) and set(item)=={'code','accepted_count','rejected_count'},
+                        'Each bag needs code, accepted_count and rejected_count')
+                code=text(item.get('code'),'code',80).upper()
+                require(re.fullmatch(r'[A-Z0-9-]{4,80}',code) is not None,'Invalid bag label code')
+                require(code not in seen,'Bag labels must be unique in processing data')
+                seen.add(code)
+                normalized.append({'code':code,
+                    'accepted_count':integer(item.get('accepted_count'),'accepted_count',0,100000),
+                    'rejected_count':integer(item.get('rejected_count'),'rejected_count',0,100000)})
+            normalized_body={'bags':normalized}
+            session=c.execute('SELECT * FROM app.bag_drop_sessions WHERE id=%s FOR UPDATE',
+                               (identifier(parts[0]),)).fetchone()
+            require(session is not None,'Bag drop-off not found',404,'not_found')
+            operation='bag_drop_processing:'+str(session['id'])
+            key=idempotency(environ)
+            old=self.service.replay(c,'staff',profile['id'],operation,key,normalized_body)
+            if old:
+                return 200,c.execute('SELECT * FROM app.bag_drop_sessions WHERE id=%s',(old,)).fetchone()
+            require(session['status']=='submitted','Bag drop-off is not awaiting processing',409,'bag_drop_processing_conflict')
+            stored=c.execute('SELECT label_code FROM app.bag_drop_items WHERE session_id=%s ORDER BY label_code FOR UPDATE',
+                              (session['id'],)).fetchall()
+            require({row['label_code'] for row in stored}==seen,
+                    'Processing data must include every bag in this drop-off exactly once',409,'bag_manifest_mismatch')
+            for item in normalized:
+                c.execute('''UPDATE app.bag_drop_items SET accepted_count=%s,rejected_count=%s,
+                    processed_by=%s,processed_at=now() WHERE session_id=%s AND label_code=%s''',
+                    (item['accepted_count'],item['rejected_count'],profile['id'],session['id'],item['code']))
+            accepted=sum(item['accepted_count'] for item in normalized)
+            rejected=sum(item['rejected_count'] for item in normalized)
+            amount=accepted*7
+            target='credited' if amount else 'no_credit'
+            if amount:
+                wallet=self.service.wallet(c,session['user_id'],True)
+                require(wallet['status']=='active','Wallet unavailable',409,'wallet_frozen')
+                adjustment=c.execute('''INSERT INTO app.wallet_adjustments(wallet_id,bag_drop_session_id,amount_cents,
+                    reason_code,requested_by,approved_by,approved_at,status)
+                    VALUES (%s,%s,%s,'bag_drop_processing',%s,%s,now(),'approved') RETURNING id''',
+                    (wallet['id'],session['id'],amount,profile['id'],profile['id'])).fetchone()['id']
+                platform=c.execute("SELECT id FROM app.ledger_accounts WHERE purpose='platform_rewards' AND currency='CAD'").fetchone()['id']
+                tx=self.service.posting(c,'adjustment','bag_drop:'+str(session['id']),
+                                        [(wallet['available_account_id'],amount),(platform,-amount)])
+                c.execute("UPDATE app.wallet_adjustments SET status='posted',posted_at=now(),ledger_transaction_id=%s WHERE id=%s",
+                          (tx,adjustment))
+            result=c.execute('''UPDATE app.bag_drop_sessions SET status=%s,reward_amount_cents=%s,
+                accepted_content_count=%s,rejected_content_count=%s,processed_by=%s,processed_at=now(),
+                processing_hash=%s,updated_at=now() WHERE id=%s RETURNING *''',
+                (target,amount,accepted,rejected,profile['id'],digest(normalized_body),session['id'])).fetchone()
+            self.service.remember(c,'staff',profile['id'],operation,key,normalized_body,'bag_drop_session',result['id'])
+            self.service.audit(c,'staff',profile['id'],'bag_drop_processed','bag_drop_session',result['id'],
+                               {'accepted_count':accepted,'rejected_count':rejected,'amount_cents':amount})
+            c.execute('''INSERT INTO app.notifications(user_id,kind,resource_type,resource_id,channel,deduplication_key)
+                VALUES (%s,%s,'bag_drop_session',%s,'in_app',%s) ON CONFLICT (deduplication_key) DO NOTHING''',
+                (session['user_id'],'bag_drop_'+target,session['id'],'bag_drop_'+target+':'+str(session['id'])))
+            return 200,result
+
+    def bag_labels(self, profile, method, parts, environ, body):
+        from .web_api import idempotency
+        with self.service.db.connect() as c:
+            if method=='GET' and not parts:
+                limit,offset=self.api.pagination(environ)
+                from .listing import filters
+                where,args=filters(environ,'issued_at','status')
+                return 200,{'items':c.execute('SELECT * FROM app.bag_labels WHERE true'+where+
+                    ' ORDER BY issued_at DESC,code LIMIT %s OFFSET %s',args+[limit,offset]).fetchall(),
+                    'limit':limit,'offset':offset}
+            if method=='POST' and not parts:
+                code=text(body.get('code'),'code',80).upper()
+                require(re.fullmatch(r'[A-Z0-9-]{4,80}',code) is not None,'Invalid bag label code')
+                normalized={'code':code}
+                key=idempotency(environ)
+                old=self.service.replay(c,'staff',profile['id'],'issue_bag_label',key,normalized)
+                if old:return 200,c.execute('SELECT * FROM app.bag_labels WHERE id=%s',(old,)).fetchone()
+                row=c.execute('INSERT INTO app.bag_labels(code,issued_by) VALUES (%s,%s) RETURNING *',
+                              (code,profile['id'])).fetchone()
+                self.service.remember(c,'staff',profile['id'],'issue_bag_label',key,normalized,'bag_label',row['id'])
+                self.service.audit(c,'staff',profile['id'],'bag_label_issued','bag_label',row['id'],{'code':code})
+                return 201,row
+            if method=='POST' and len(parts)==2 and parts[1]=='retire':
+                code=text(parts[0],'code',80).upper()
+                row=c.execute("UPDATE app.bag_labels SET status='retired' WHERE code=%s AND status='available' RETURNING *",
+                              (code,)).fetchone()
+                require(row is not None,'Available bag label not found',404,'not_found')
+                self.service.audit(c,'staff',profile['id'],'bag_label_retired','bag_label',row['id'],{'code':code})
+                return 200,row
+        require(False,'Route not found',404,'not_found')
 
     def depots(self, profile, operational, method, parts, environ, body):
         from .web_api import idempotency

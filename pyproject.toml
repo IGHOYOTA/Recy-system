@@ -3,11 +3,11 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "recy-registry"
+name = "recy-app"
 version = "0.1.0"
-description = "Return-It registry mirror and UPC verification API"
+description = "Bottle bag drop-off rewards application"
 requires-python = ">=3.9"
-dependencies = ["psycopg[binary]>=3.2,<4", "gunicorn>=23,<24", "tzdata>=2026.6"]
+dependencies = ["psycopg[binary]>=3.2,<4", "gunicorn>=23,<24"]
 
 [project.scripts]
 recy = "recy.__main__:main"

@@ -1,9 +1,8 @@
 # User, machine, session, wallet, and payout schema proposal
 
-Status: approved in PR #3. The executable database implementation is
-`recy/migrations/002_application_schema.sql`; see
-[Application database migration](application-migration.md). HTTP APIs, firmware,
-Auth-provider configuration, and recovery-worker deployment remain separate work.
+Status: superseded. This proposal describes the retired reverse-vending-machine
+and registry design. The current bag-drop and processing-center workflow is
+documented in [the API guide](api.md) and [portal guide](portal.md).
 
 The product registry and its four existing `recy` tables remain unchanged,
 including the `Photo` column. Supabase Auth owns credentials and login sessions.

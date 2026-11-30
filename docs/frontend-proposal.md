@@ -1,9 +1,8 @@
-# Frontend proposal — draft for approval
+# Frontend proposal — historical draft
 
-Status: approved for implementation with the user's capacity update: 8,000 accepted
-bottles since confirmed evacuation means almost full, with machine sensor reports
-providing additional fill levels. This document retains the original planning
-scope; the implemented contracts and release boundaries are in `docs/portal.md`.
+Status: superseded. This proposal describes the retired machine/fleet workflow.
+The current customer drop-off and processing portal is documented in
+[the portal guide](portal.md).
 
 ## Experience and navigation
 
