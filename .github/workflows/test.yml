@@ -23,7 +23,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - run: pip install .
+      - run: npm ci
+      - run: npm run build:scanner
+      - run: git diff --exit-code -- recy/frontend/scanner-lib.js
       - run: python -m unittest discover -v
       - run: node --input-type=module --check < recy/frontend/app.js
       - run: node --input-type=module --check < recy/frontend/api.js

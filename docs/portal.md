@@ -10,8 +10,9 @@ stored in application tables.
 
 The customer signs in with a verified email or phone. After login, the portal opens
 a bottle bag drop-off prompt. Starting a drop-off requires the expected bag count
-(1–100). The customer scans each unique pre-issued barcode using the rear camera,
-or enters the label code manually if browser barcode detection is unavailable.
+(1–100). The customer scans each unique pre-issued QR or barcode label using the
+rear camera. The scanner supports iPhone Safari and other browsers without native
+barcode detection. Manual label entry is also available.
 
 The portal tracks progress against the expected count and enables submit only when
 every bag has a different issued label. A label that is unknown, already reserved,
@@ -68,6 +69,9 @@ python scripts/dev.py
 Open `http://127.0.0.1:8000`. The local server never migrates the configured
 database. Authenticated routes require a migrated PostgreSQL database and
 configured Supabase Auth provider. It is for local development only.
+
+When changing the camera decoder, run `npm ci && npm run build:scanner`; the
+generated scanner bundle is served and deployed with the Python assets.
 
 Back up the database, inspect `python -m recy migrate --plan`, then apply
 `python -m recy migrate` with the reviewed release code. Migration `007` adds bag
