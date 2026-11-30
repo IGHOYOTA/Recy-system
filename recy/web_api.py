@@ -245,7 +245,8 @@ class ApplicationAPI:
                 row=c.execute('SELECT * FROM app.bag_drop_sessions WHERE id=%s AND user_id=%s',
                               (identifier(parts[0],'session_id'),profile['id'])).fetchone()
                 require(row is not None,'Bag drop-off not found',404,'not_found')
-                row['bags']=c.execute('SELECT label_code,scanned_at FROM app.bag_drop_items WHERE session_id=%s ORDER BY scanned_at,label_code',
+                row['bags']=c.execute('''SELECT label_code,scanned_at,accepted_count,rejected_count,processed_at
+                    FROM app.bag_drop_items WHERE session_id=%s ORDER BY scanned_at,label_code''',
                                       (row['id'],)).fetchall()
                 return 200,row
         if method=='POST' and len(parts)==2:

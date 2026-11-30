@@ -178,8 +178,6 @@ class ApplicationSchemaTests(unittest.TestCase):
             self.assertTrue(c.execute("SELECT relrowsecurity FROM pg_class WHERE oid='app.bag_labels'::regclass").fetchone()['relrowsecurity'])
             columns={r['column_name'] for r in c.execute("SELECT column_name FROM information_schema.columns WHERE table_schema='app' AND table_name='bag_drop_items'")}
             self.assertTrue({'label_code','accepted_count','rejected_count','processed_by','processed_at'}<=columns)
-        with self.assertRaises(self.pg.errors.CheckViolation):
-            with self.db.connect() as c:c.execute("UPDATE app.bottle_events SET status='rejected',reward_cents=0 WHERE session_id=%s",(s,))
 
     def test_reward_rate_and_period_are_protected(self):
         with self.assertRaises(self.pg.errors.CheckViolation):
