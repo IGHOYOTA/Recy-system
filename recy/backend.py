@@ -1,14 +1,9 @@
-"""Choose PostgreSQL for deployment; retain SQLite for local development."""
+"""Require the PostgreSQL application database."""
 import os
 
-from .database import Database
-
-
-def get_database(path=None):
+def get_database():
     url = os.environ.get("DATABASE_URL")
-    if url:
-        from .postgres import PostgresDatabase
-        return PostgresDatabase(url)
-    if os.environ.get("RECY_REQUIRE_POSTGRES") == "1":
-        raise ValueError("DATABASE_URL is required; SQLite fallback is disabled")
-    return Database(path or os.environ.get('RECY_DB', 'data/registry.sqlite3'))
+    if not url:
+        raise RuntimeError("DATABASE_URL is required for the application")
+    from .postgres import PostgresDatabase
+    return PostgresDatabase(url)

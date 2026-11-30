@@ -1,41 +1,15 @@
-# Recy registry
+# Recy
 
-A Python 3.9+ project that scrapes Return-It Encorp's public registered-products
-registry, reconciles a Supabase PostgreSQL mirror, and exposes a UPC verification
-API on Render Free. GitHub Actions runs resumable scheduled scrapes. SQLite
-remains available for local development.
+Recy is a customer account and rewards application for bottle bag drop-offs.
+Customers sign up, log in, scan a specified number of unique pre-issued bag labels,
+and submit the drop-off. A processing location later records accepted and rejected
+contents for every bag. The application credits 7 cents per accepted bottle to the
+customer's existing wallet. Users can review deposits, balances and withdrawals.
 
-## Proposed next-stage database design
+## Application setup
 
-The [user, machine-session, wallet, and manual-payout schema proposal](docs/system-schema-proposal.md)
-records the approved business rules. The versioned application migration and its
-verification steps are documented in [Application database migration](docs/application-migration.md).
-User, machine, wallet, and payout HTTP APIs remain a separate implementation step.
-
-## Deploy with Supabase, Render Free, and GitHub Actions
-
-The project API is deployed at **https://recy-api.onrender.com** on Render Free
-in Virginia. Supabase stores the registry and checkpoints. The GitHub Actions
-database secret is configured; the first complete scrape must finish before
-UPC lookup becomes ready. Check [scraper runs](https://github.com/IGHOYOTA/Recy-system/actions/workflows/scrape.yml)
-for current progress.
-
-Future code changes go through pull requests for review. After an approved PR
-is merged into `main`, Render deploys that commit after its CI checks pass.
-Infrastructure configuration changes in `render.yaml` must also be applied to
-the existing service; the initial service was provisioned through Render's API,
-so it is not automatically managed by a Blueprint.
-
-The instructions below also describe how to set up another environment. Use the
-existing Render service for this project instead of creating a duplicate.
-
-### 1. Initialize Supabase PostgreSQL
-
-Create a Supabase project, open **Connect → Session pooler**, and copy its exact
-PostgreSQL connection string. Session pooling supports IPv4 connections from
-Render and GitHub-hosted runners. Use `sslmode=require`; percent-encode reserved
-password characters. This is a database credential, not an anon/service API key.
-See [Supabase connections](https://supabase.com/docs/guides/database/connecting-to-postgres).
+Requirements: Python 3.9+, PostgreSQL (Supabase is supported), and a Supabase Auth
+project.
 
 ```sh
 python3 -m venv .venv
@@ -43,271 +17,81 @@ source .venv/bin/activate
 pip install .
 ```
 
-Copy `.env.example` to `.env` and replace the placeholders. The file is ignored
-by Git and is not loaded automatically. Quote values appropriately for your
-shell, especially passwords containing `$`.
-Each line must contain a single assignment, such as `DATABASE_URL=postgresql://...`;
-do not paste a second `DATABASE_URL=` prefix into the value.
+Configure these server-side environment variables:
+
+- `DATABASE_URL`: PostgreSQL connection string using the Supabase session pooler.
+- `SUPABASE_URL`: Supabase project URL.
+- `SUPABASE_PUBLISHABLE_KEY`: publishable key used by the Auth adapter.
+- `RECY_ALLOWED_ORIGINS`: exact comma-separated browser origins.
+
+Back up the database, inspect and apply migrations explicitly:
 
 ```sh
-set -a
-source .env
-set +a
-python -m recy init-db
-python -m recy probe
+python -m recy migrate --plan
+python -m recy migrate
 ```
 
-`init-db` applies the packaged idempotent migration. Tables and the UPC function
-live in the private **`recy` schema**, outside Supabase's default public Data API.
-Keep this schema out of Supabase's exposed schemas. Product rows appear in
-`recy.registered_products` after the first complete publication. The API never
-runs migrations or creates tables on startup. Existing SQLite data is not
-automatically copied; the first PostgreSQL scrape populates Supabase independently.
+Migrations `007_bag_dropoffs.sql` and `008_retire_registry.sql` add pre-issued label
+inventory, user bag-drop sessions and per-bag processing results, then remove the
+scraped product registry, scrape checkpoints and source-refresh tables. The
+migration ledger and existing application accounts, deposit history, payouts and
+wallet ledger are preserved. Startup and HTTP requests never apply migrations.
 
-### 2. Deploy the API on Render Free
+## Bag drop-off flow
 
-In Render, select **New → Blueprint**, connect this repository, and use
-`render.yaml`. It defines one Free Python service:
+1. A verified customer logs in and is prompted to start a bottle bag drop-off.
+2. The customer enters the expected bag count and scans each unique pre-issued bag
+   label with the device camera. Manual label entry is available as a fallback.
+3. The customer submits once every expected bag label is scanned. Submission records
+   the bags and does not change the wallet balance.
+4. At the processing location, an authenticated staff operator submits accepted and
+   rejected bottle counts for each bag label. The manifest must match every bag in
+   the drop-off exactly once.
+5. The system records the counts and posts `accepted bottles × 7 cents` to the
+   customer's available balance, exactly once. Rejected contents do not earn credit.
 
-| Setting | Value |
-| --- | --- |
-| Build | `pip install .` |
-| Start | Gunicorn serving `recy.wsgi:application` on `0.0.0.0:$PORT` |
-| Health check | `/health` |
-| `DATABASE_URL` | Supabase Session pooler string; enter when prompted |
-| `RECY_REQUIRE_POSTGRES` | `1`; disables accidental SQLite fallback |
-| `RECY_API_KEY` | Secret automatically generated by Render |
+Administrators issue unique labels from the operations portal. Labels cannot be
+reused after being scanned, including when a draft drop-off is cancelled. Staff can
+inspect processing results and customers can view bag labels, accepted/rejected
+counts, rewards and wallet transactions in the portal.
 
-Retrieve `RECY_API_KEY` from Render's environment settings for your calling
-application's server-side secrets. API routes require this Bearer token. Keep it
-out of public browser code; access this API through your authenticated backend.
-Render Free sleeps after 15 idle minutes and takes about a minute to wake.
-Data lives in Supabase because Render's local filesystem is ephemeral. No paid
-Render worker or cron job is configured. See [Render Free limits](https://render.com/docs/free).
+## Authentication and payouts
+
+Supabase Auth handles account signup, login, verification, recovery and password
+changes. Browser sessions use Secure, HttpOnly cookies through the same-origin
+browser adapter. Direct API clients use bearer authentication.
+
+Withdrawals remain user-initiated requests to an Interac email. The minimum is $5
+CAD, there are no fees, and submission reserves funds until the operations team
+records payment or releases a confirmed-unpaid request. It is not an automated bank
+transfer.
+
+Bootstrap the first administrator after signup and verification:
 
 ```sh
-curl https://YOUR-SERVICE.onrender.com/health
-curl https://YOUR-SERVICE.onrender.com/ready
-curl -H "Authorization: Bearer $RECY_API_KEY" \
-  https://YOUR-SERVICE.onrender.com/api/v1/upcs/080696922510
+python -m recy grant-staff --auth-user-id AUTH_USER_UUID --role administrator
 ```
 
-`/health` is process health and does not contact the database. `/ready` verifies
-database access and a published registry; 503 before the first complete scrape
-is expected. Neither health endpoint requires authentication. API routes return
-401 for missing/wrong tokens and 503 when the database is unavailable.
+Run the durable recovery worker with `python -m recy work`, or execute a bounded
+pass with `python -m recy work --once`. The bundled portal and JSON API are served
+by Gunicorn through `recy.wsgi:application`. `/health` checks process health;
+`/ready` checks PostgreSQL connectivity. API details are in [docs/api.md](docs/api.md)
+and portal operations in [docs/portal.md](docs/portal.md).
 
-### 3. Enable GitHub Actions scraping
+## Retired integrations
 
-In **Settings → Secrets and variables → Actions**, add a repository secret
-named **`DATABASE_URL`** with the same Supabase Session pooler string. Then open
-**Actions → Refresh Return-It registry → Run workflow** for the initial scrape.
-
-The workflow checks the site's **Database Last Updated** date (including final-page
-metadata when necessary) daily at
-**11:23 p.m. America/Vancouver**. A newer date queues a scrape for the next
-**12:00 midnight** in Vancouver. An unchanged or older date does not start another
-scrape; the previous automatic seven-day refresh has been removed. When a reliable
-date is unavailable, the approved fallback uses the product total and first-page
-fingerprint, with the same midnight gate. It can miss changes elsewhere that leave
-those signals unchanged.
-
-Each scrape invocation works for at most **3 hours**, saving unpublished page
-checkpoints in Supabase. Recovery slots at **3:15, 6:15 and 9:15 a.m.** resume only
-a due changed-version job. With no due job they exit without requesting Return-It.
-GitHub Actions can delay schedules, so midnight is the target rather than a strict
-start-time guarantee. Workflow concurrency and database leases prevent overlapping
-workers. No credentials are stored in workflow files or artifacts.
-
-On an approved merge, the workflow initializes only the private registry and source
-monitoring state (migrations 005–006), then checks the source date. It never implicitly
-upgrades unrelated application tables. A code push cannot force a bulk refresh.
-Manual workflow runs offer **check** (queue a changed date) and **scrape** (run or
-resume an already-due job); neither bypasses the date or midnight gate.
-
-The active product table changes only after a complete validated snapshot. Failed
-fetches, time budgets and dry runs do not mark a source date imported. Newer releases
-receive their own midnight deadline; source rollback and invalid dates fail closed.
-See [source refresh scheduling](docs/source-refresh.md) for baselines, recovery,
-clock rules, and operational commands.
-
-```sh
-python -m recy init-db
-python -m recy init-source-monitor
-python -m recy check-source-update --timezone America/Vancouver
-python -m recy scheduled-sync --max-seconds 10800
-```
-
-`--dry-run` retains checkpoints without publishing. `--interval-days` is removed.
-An operator can still explicitly run the uninterrupted `sync` command when a
-reviewed, forced full refresh is necessary; it is never called by the scheduler.
-
-For local production-server testing:
-
-```sh
-gunicorn recy.wsgi:application --bind 127.0.0.1:8000
-```
-
-## Current source status
-
-The [unfiltered registry search](https://www.return-it.ca/registeredbrands/?upc=&St=&flvr=&type=&size=) was inspected
-on October 25, 2026. Its search form uses `upc`, `St` (brand), `flvr`, `type`,
-and `size`. The scraper starts at that exact URL, including all five empty
-search parameters, rather than the bare landing page.
-
-**Live access verified:** the initial HTTP 403 response was caused by the HTTP
-client identifier. The server returned a message that the page was forbidden
-to bots, spiders, and indexers. A browser-compatible User-Agent that still
-identifies the project (`Mozilla/5.0 (compatible; RecyRegistry/0.1; public registry mirror)`)
-returned HTTP 200. The Python client's `probe` command successfully loaded and
-validated pages 1, 2, and 5,213 against the live site.
-
-At verification time the registry advertised **156,377 products**, last updated
-October 23, 2026. Pages contain 30 rows, with 17 on the last page. Pagination uses
-`Se=38` and `Rn=<page>`. The total count is in a paragraph's `title` attribute;
-the disabled Next link on the last page is ignored.
-
-The verified public columns, in order, are `#`, `Brand`, `Flavour`, `Product Type`,
-`Container Type`, `UPC`, and `Photo`. No full 5,213-page import has been run yet.
-Sample validation is distinct from a complete registry sync. Test fixtures
-include captured public tables from the three sampled pages as well as synthetic
-cases; pagination in the captured fixtures is reduced to sample links.
-
-## Run
-
-From this project directory:
-
-```sh
-python3 -m recy probe
-python3 -m recy sync --dry-run
-python3 -m recy sync
-python3 -m recy serve
-```
-
-The API listens on `http://127.0.0.1:8000`. Use another terminal:
-
-```sh
-curl http://127.0.0.1:8000/api/v1/upcs/001234567890
-python3 -m recy verify 001234567890
-python3 -m recy status
-```
-
-`001234567890` is an example identifier, not a verified registered product.
-Without `DATABASE_URL`, the local database defaults to `data/registry.sqlite3`; override it with
-`RECY_DB` or `python3 -m recy --db /path/registry.sqlite3 ...`.
-`DATABASE_URL` selects PostgreSQL and takes precedence over the local path.
-
-`probe` fetches only the first, second, and last pages and reports their schema,
-row ranges, and advertised total. It does not open or change the database.
-A full sync fetches all 5,213 pages at the observed registry size. Allow several
-hours, depending on response time. `sync --dry-run` also fetches every page;
-use `probe` for a quick connectivity check.
-
-## Schema contract
-
-`registered_products` is created only after a complete scrape is validated.
-Its columns exactly match the **public HTML result table's header labels and
-order**, with no added ID, timestamps, or sync columns. All values are stored
-as TEXT, retaining displayed text and leading zeroes; HTML entities are decoded
-and display whitespace collapsed. Missing UPC cells remain empty strings.
-Return-It's private database schema, SQL types, keys, and unpublished fields
-cannot be determined from its website, so this project does not claim to mirror
-that private schema. Public header parity has been verified on sampled live pages.
-
-Operational metadata lives in the separate `sync_runs` table. The UPC expression
-index belongs to `registered_products` and adds no columns. Matching removes
-spaces and hyphens, but never strips leading zeroes or converts codes to numbers.
-All rows matching a code are returned; UPCs are not assumed unique.
-UPC-A/EAN/GTIN equivalence and check-digit validation are not applied.
-
-## Synchronization
-
-The scraper fetches the unfiltered search and discovers numbered pagination
-links on each response. It follows the site's link URLs and pagination parameter
-names rather than assuming a specific page parameter. The five empty search
-fields are retained on every request. Page numbers must cover every page from
-1 through the last discovered page. A result count, when present, must match
-the number of collected rows. Without a count, multiple numbered pages and
-consistent page sizes are required, with a possibly shorter final page.
-Repeated rows across different pages are rejected to detect ignored pagination
-parameters or a changing source.
-Products without UPCs are retained to preserve the source table.
-
-Only after every result page succeeds does one transaction add new rows and
-delete rows absent from the snapshot. An edited product row counts as a removal
-and an addition because no stable source ID is known. A failed request, count
-mismatch, unknown schema, pagination loop, or empty snapshot leaves existing
-product records unchanged. A source header change requires an explicit migration.
-A snapshot started before the latest committed sync is rejected.
-
-By default, a sync that would remove more than 25% of existing rows is rejected.
-After checking a large legitimate source change, adjust this limit explicitly:
-
-```sh
-python3 -m recy sync --dry-run --max-removal-fraction 0.5
-python3 -m recy sync --max-removal-fraction 0.5
-```
-
-Use `--count-pattern 'YOUR_REGEX_WITH_COUNT_CAPTURE_GROUP'` once the source's
-actual total-count text is known. A single page without a result count cannot
-establish completeness and is rejected. Requests
-are sequential with at least one second between them (`--delay` changes this).
-No automatic retry loop repeatedly hits blocked requests.
-
-PostgreSQL loads incoming rows using COPY and replaces active rows in one
-transaction; readers see either the previous or the new complete registry.
-An advisory lock serializes publications. PostgreSQL's removal guard compares
-distinct product content excluding the `#` display position, because source
-insertions can renumber many existing rows. The `#` column is still mirrored;
-whole-row addition/removal reports include renumbering changes. Resumable
-`scheduled-sync` requires PostgreSQL; the plain `sync` command is uninterrupted.
-
-## API
-
-| Method | Path | Behavior |
-| --- | --- | --- |
-| GET | `/api/v1/upcs/{upc}` | 200 with `registered`, `matches`, `last_synced_at`, and `source_url` |
-| GET | `/api/v1/schema` | Exact imported column labels and their local storage type |
-| GET | `/health` | Process health |
-| GET | `/ready` | 200 after first committed sync; 503 beforehand |
-
-Before the first sync, lookup and schema endpoints return 503 rather than
-reporting a code as unregistered. Malformed codes return 400; an unknown code
-returns 200 with `registered: false`. An absent code means **not found in the
-local snapshot**. Return-It notes that not all registered products have a UPC
-documented. Every lookup includes the last sync time so callers can assess age;
-readiness does not imply freshness. API lookups never request the upstream site.
-
-The `serve` command remains an unauthenticated registry development server. Hosted
-traffic uses Gunicorn and `recy.wsgi:application`. Registry routes use the existing
-shared API key. The application APIs use Supabase user authentication or a scoped
-machine credential; see the [API contracts and deployment guide](docs/api.md) for
-signup/login, collection sessions, wallet, manual payouts and staff operations.
-`GET /api/v1/openapi.json` provides the machine-readable route specification.
-
-The customer and back-office portal is available at `/` on the same service.
-It includes account access, bottle deposits, wallet activity, withdrawals, deposit
-reviews, machine capacity and evacuation custody reports. See the
-[portal guide](docs/portal.md) for local preview, machine sensor messages,
-permissions and migration 004 deployment. Run `python scripts/dev.py` for a
-loopback-only portal server; there is no frontend build or separate hosting bill.
+The Return-It scraper, product registry and its database storage are retired. UPC
+lookup endpoints and the reverse-vending-machine session-start, scan and telemetry
+APIs are not part of the supported service. Historical machine deposits and their
+wallet entries remain available in customer history; no existing financial records
+are rewritten.
 
 ## Tests
 
 ```sh
-python3 -m unittest discover -v
+python -m unittest
 ```
 
-Tests cover synthetic HTML parsing, pagination, completeness rejection, exact
-column preservation, leading zeroes, additions/removals, dry runs, rollback on
-failure, schema drift, stale concurrent snapshots, and actual local HTTP lookups.
-Captured live tables exercise the real column headers, title-attribute total,
-pagination links, disabled Next link, and first/second/last-page probe. The tests
-run offline; `python3 -m recy probe` performs the separate live connectivity check.
-
-Deployment tests also cover Bearer authentication, missing PostgreSQL configuration,
-source-generation changes, and interruption/resume without partial publication.
-PostgreSQL tests require `TEST_DATABASE_URL` pointing at a disposable database
-named **`recy_test`**; they reset its `recy` schema. Never use your Supabase
-production URL. `.github/workflows/test.yml` provides an isolated PostgreSQL 17
-service and runs the full suite on pushes and pull requests.
+Database-backed tests require `TEST_DATABASE_URL` pointed only at a disposable
+PostgreSQL database named `recy_test`. The test suite refuses to reset any other
+database. Without that variable, integration tests are skipped.

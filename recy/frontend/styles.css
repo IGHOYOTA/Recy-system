@@ -274,6 +274,12 @@ small,
   font-size: 12px;
   color: var(--muted);
 }
+.top-actions .bag-drop-action {
+  min-height: 38px;
+  padding: 8px 12px;
+  color: #fff;
+  font-size: 12px;
+}
 .mode-pill {
   background: #e8eddf;
   color: var(--forest);
@@ -802,6 +808,66 @@ dialog::backdrop {
   margin-bottom: 22px;
   gap: 10px;
 }
+.bag-camera {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  margin: 18px 0;
+}
+.bag-camera video {
+  width: min(100%, 420px);
+  aspect-ratio: 4 / 3;
+  background: #18251f;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  object-fit: cover;
+}
+.bag-code-entry form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 12px;
+}
+.bag-progress {
+  margin: 18px 0;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.bag-progress ul {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px 18px;
+  list-style: none;
+  padding: 0;
+  margin: 12px 0 0;
+}
+.bag-progress li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-width: 0;
+  border-bottom: 1px solid var(--line);
+  padding: 8px 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  overflow-wrap: anywhere;
+}
+.bag-progress li .icon {
+  flex: 0 0 auto;
+  color: #42653d;
+}
+.bag-processing-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 12px;
+  margin: 0 0 10px;
+}
+.bag-processing-row legend {
+  padding: 0 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
 .close {
   font-size: 24px;
   color: var(--muted);
@@ -1274,6 +1340,14 @@ dialog::backdrop {
   }
   .top-actions button {
     white-space: nowrap;
+  }
+  .top-actions .bag-drop-action {
+    width: 38px;
+    min-width: 38px;
+    padding: 8px;
+  }
+  .bag-drop-label {
+    display: none;
   }
   .top-actions .link {
     font-size: 11px;

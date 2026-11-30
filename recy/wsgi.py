@@ -1,5 +1,4 @@
 """Production JSON WSGI entrypoint. No schema changes occur on request/startup."""
-import hmac
 import json
 import logging
 import os
@@ -74,36 +73,24 @@ def application(environ,start_response):
             require(origin is not None,'CORS Origin required')
             status,body=200,{}
             extra.extend([('Access-Control-Allow-Methods','GET, POST, PATCH, OPTIONS'),
-                          ('Access-Control-Allow-Headers','Authorization, Content-Type, Idempotency-Key, X-Machine-Key, X-Recy-Browser'),
+                          ('Access-Control-Allow-Headers','Authorization, Content-Type, Idempotency-Key, X-Recy-Browser'),
                           ('Access-Control-Max-Age','600')])
         elif path.startswith('/api/v1/browser/'):
             from .browser import dispatch
             status,body,cookies=dispatch(environ,read_body(environ),get_database())
             extra.extend(cookies)
-        elif path in ('/health','/ready','/api/v1/schema') or path.startswith('/api/v1/upcs/'):
+        elif path in ('/health','/ready'):
             if method!='GET':status,body=405,{'error':'Method not allowed'}
             elif path=='/health':status,body=200,{'status':'ok'}
             else:
-                key=os.environ.get('RECY_API_KEY','')
-                auth=environ.get('HTTP_AUTHORIZATION','')
-                authorized=not key or hmac.compare_digest(auth.encode(),('Bearer '+key).encode())
-                if path.startswith('/api/') and not authorized:status,body=401,{'error':'Unauthorized'}
-                elif path=='/ready':
-                    latest=get_database().status();status,body=(200 if latest else 503),{'ready':latest is not None}
-                elif path=='/api/v1/schema':
-                    latest=get_database().status()
-                    status,body=(200,{'table':'registered_products','columns':latest['headers'],
-                                     'storage_type':'TEXT','source_url':latest['source_url']}) if latest else (503,{'error':'Registry has not been synced'})
-                else:
-                    from urllib.parse import unquote
-                    result=get_database().verify(unquote(path[len('/api/v1/upcs/'):]))
-                    status,body=(200,result) if result is not None else (503,{'error':'Registry has not been synced'})
+                with get_database().connect() as db:db.execute('SELECT 1')
+                status,body=200,{'ready':True}
         elif path=='/api/v1/openapi.json' and method=='GET':
             from .openapi import specification
             status,body=200,specification()
         elif path.startswith(('/api/v1/auth/','/api/v1/me','/api/v1/wallet','/api/v1/payouts',
-                              '/api/v1/collection-sessions','/api/v1/machines/','/api/v1/support-cases','/api/v1/admin/',
-                              '/api/v1/notifications','/auth/','/collection-sessions','/me','/wallet','/payouts','/machines/','/support-cases','/admin/','/notifications')):
+                              '/api/v1/collection-sessions','/api/v1/bag-drops','/api/v1/support-cases','/api/v1/admin/',
+                              '/api/v1/notifications','/auth/','/collection-sessions','/bag-drops','/me','/wallet','/payouts','/support-cases','/admin/','/notifications')):
             from .web_api import ApplicationAPI
             status,body=ApplicationAPI(get_database()).dispatch(environ,read_body(environ))
     except APIError as exc:

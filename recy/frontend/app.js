@@ -7,6 +7,8 @@ let me = null,
   activeTab = "deposits",
   offset = 0,
   filters = {};
+let promptBagDrop = false,
+  bagDrop = null;
 const PAGE = 20;
 const paths = {
   home: "M3 10 12 3l9 7v10H3Zm6 10v-7h6v7",
@@ -18,6 +20,7 @@ const paths = {
   arrow: "M5 12h14m-5-5 5 5-5 5",
   bottle: "M10 3h4v4l3 4v9H7v-9l3-4Zm-3 11h10",
   check: "m5 12 4 4L19 6",
+  scan: "M4 7V4h3m10 0h3v3m0 10v3h-3M7 20H4v-3m2-5h12m-9-3v6m6-6v6",
   machine: "M5 2h14v20H5Zm4 4h6v6H9Zm0 11h6",
   truck:
     "M2 6h12v11H2Zm12 5h4l4 4v2h-8M5 17a2 2 0 1 0 0 4 2 2 0 0 0 0-4m13 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4",
@@ -120,6 +123,143 @@ function modal(title, body, onSubmit) {
     });
   }
 }
+function stopBagCamera() {
+  if (bagDrop?.timer) clearInterval(bagDrop.timer);
+  bagDrop?.stream?.getTracks().forEach((track) => track.stop());
+  if (bagDrop) {
+    bagDrop.timer = null;
+    bagDrop.stream = null;
+  }
+}
+dialog.addEventListener("close", () => {
+  const active = bagDrop;
+  stopBagCamera();
+  bagDrop = null;
+  if (active && !active.finished)
+    request(`/bag-drops/${active.id}/cancel`, { method: "POST", body: {} }).catch(() => {});
+});
+function bagDropPrompt() {
+  dialog.innerHTML = `<div class="dialog-heading"><h2 id="dialog-title">Bottle bag drop-off</h2><button class="close" data-action="close-dialog" aria-label="Close">×</button></div><p class="intro">Ready to drop off recyclable bottles? Scan the unique label on each bag before handing them in.</p><div class="form-actions"><button class="button" data-action="bag-drop-start">Start bottle bag drop</button><button class="button secondary" data-action="close-dialog">Not now</button></div>`;
+  dialog.showModal();
+}
+function bagDropCountForm() {
+  dialog.innerHTML = `<div class="dialog-heading"><h2 id="dialog-title">Start a bag drop-off</h2><button class="close" data-action="close-dialog" aria-label="Close">×</button></div><div data-error></div><form id="bag-count-form">${field("bag_count", "Number of bags", "number", 'required min="1" max="100" step="1" inputmode="numeric"')}<div class="form-actions"><button class="button" type="submit">Continue to scanning ${icon("arrow")}</button><button class="button secondary" type="button" data-action="close-dialog">Cancel</button></div></form>`;
+  dialog.showModal();
+  dialog.querySelector("#bag-count-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const submit = form.querySelector('[type="submit"]');
+    submit.disabled = true;
+    try {
+      const bag_count = Number(new FormData(form).get("bag_count"));
+      if (!Number.isInteger(bag_count) || bag_count < 1 || bag_count > 100)
+        throw new Error("Enter a whole number from 1 to 100.");
+      const session = await request("/bag-drops", {
+        method: "POST",
+        key: crypto.randomUUID(),
+        body: { bag_count },
+      });
+      bagDropScanner(session);
+    } catch (error) {
+      errorMessage(error, dialog);
+    } finally {
+      if (submit.isConnected) submit.disabled = false;
+    }
+  });
+}
+function updateBagProgress() {
+  if (!bagDrop) return;
+  const progress = dialog.querySelector("#bag-progress");
+  if (!progress) return;
+  progress.innerHTML = `<strong>${bagDrop.codes.length} of ${bagDrop.expected} labels scanned</strong><ul>${bagDrop.codes.map((code) => `<li>${e(code)} ${icon("check")}</li>`).join("")}</ul>`;
+  const submit = dialog.querySelector('[data-action="bag-drop-submit"]');
+  if (submit) submit.disabled = bagDrop.codes.length !== bagDrop.expected;
+  if (bagDrop.codes.length === bagDrop.expected) stopBagCamera();
+}
+async function recordBagCode(value) {
+  const code = String(value || "").trim().toUpperCase();
+  if (!code || !bagDrop || bagDrop.busy || bagDrop.codes.includes(code)) return;
+  if (bagDrop.codes.length >= bagDrop.expected) return;
+  bagDrop.busy = true;
+  try {
+    await request(`/bag-drops/${bagDrop.id}/bags`, {
+      method: "POST",
+      body: { code },
+    });
+    bagDrop.codes.push(code);
+    const error = dialog.querySelector("[data-error]");
+    if (error) error.innerHTML = "";
+    updateBagProgress();
+  } finally {
+    bagDrop.busy = false;
+  }
+}
+function bagDropScanner(session) {
+  stopBagCamera();
+  bagDrop = {
+    id: session.id,
+    expected: session.expected_bag_count,
+    codes: [],
+    stream: null,
+    timer: null,
+    busy: false,
+    detector: null,
+  };
+  dialog.innerHTML = `<div class="dialog-heading"><h2 id="dialog-title">Scan each bag label</h2><button class="close" data-action="close-dialog" aria-label="Close">×</button></div><p class="supporting">Scan all ${bagDrop.expected} unique, issued bag labels. Your drop-off is credited after processing records the accepted contents.</p><div data-error></div><div class="bag-camera"><video id="bag-camera" autoplay muted playsinline aria-label="Camera preview for bag barcode"></video><button class="button secondary" data-action="bag-camera-start">Start camera ${icon("scan")}</button></div><div class="bag-code-entry"><form id="bag-code-form">${field("code", "Bag label code", "text", 'required maxlength="80" autocomplete="off"')}<button class="button secondary" type="submit">Add scanned code</button></form></div><div id="bag-progress" class="bag-progress"></div><div class="form-actions"><button class="button" data-action="bag-drop-submit" disabled>Submit bag drop-off ${icon("arrow")}</button><button class="button danger" data-action="bag-drop-cancel">Cancel drop-off</button></div>`;
+  dialog.showModal();
+  dialog.querySelector("#bag-code-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const input = form.elements.code;
+    try {
+      await recordBagCode(input.value);
+      if (bagDrop?.codes.includes(input.value.trim().toUpperCase())) input.value = "";
+      input.focus();
+    } catch (error) {
+      errorMessage(error, dialog);
+    }
+  });
+  updateBagProgress();
+}
+async function startBagCamera() {
+  if (!bagDrop || !navigator.mediaDevices?.getUserMedia) {
+    throw new Error("Camera access is not available. Enter each label code below.");
+  }
+  if (!("BarcodeDetector" in window)) {
+    throw new Error("Barcode scanning is not supported in this browser. Enter each label code below.");
+  }
+  const supported = await BarcodeDetector.getSupportedFormats();
+  const formats = ["code_128", "code_39", "ean_13", "ean_8", "upc_a", "upc_e", "qr_code", "itf"]
+    .filter((format) => supported.includes(format));
+  if (!formats.length) throw new Error("No supported barcode formats are available. Enter each label code below.");
+  bagDrop.detector = new BarcodeDetector({ formats });
+  bagDrop.stream = await navigator.mediaDevices.getUserMedia({
+    audio: false,
+    video: { facingMode: { ideal: "environment" } },
+  });
+  const video = dialog.querySelector("#bag-camera");
+  video.srcObject = bagDrop.stream;
+  await video.play();
+  bagDrop.timer = setInterval(async () => {
+    if (!bagDrop || bagDrop.busy || !video.videoWidth) return;
+    try {
+      const codes = await bagDrop.detector.detect(video);
+      if (codes[0]?.rawValue) await recordBagCode(codes[0].rawValue);
+    } catch (error) {
+      const target = dialog.querySelector("[data-error]");
+      if (target) target.innerHTML = errorHTML(error);
+    }
+  }, 300);
+}
+async function submitBagDrop() {
+  if (!bagDrop || bagDrop.codes.length !== bagDrop.expected) return;
+  await request(`/bag-drops/${bagDrop.id}/submit`, { method: "POST", body: {} });
+  bagDrop.finished = true;
+  stopBagCamera();
+  dialog.close();
+  toast("Bag drop-off submitted for processing.");
+  await route();
+}
 const submitButton = (name = "Save") =>
   `<div class="form-actions"><button class="button" type="submit">${name}</button><button class="button secondary" type="button" data-action="close-dialog">Cancel</button></div>`;
 const pager = (count) =>
@@ -137,16 +277,16 @@ const publicFooter = () =>
 function landing() {
   app.innerHTML =
     publicHeader() +
-    `<main class="landing"><section class="hero"><div><p class="eyebrow">A little return. A bigger difference.</p><h1>Good for the planet.<br><em>Good for your pocket.</em></h1><p>Give your bottles a new beginning. Recycle at a Recy machine, earn rewards, and keep track of every return in one place.</p><div class="form-actions"><a class="button" href="#/signup">Start your recycling journey ${icon("arrow")}</a><a class="link" href="#/how-it-works">See how it works</a></div><p class="supporting">7¢ per accepted bottle. Simple, transparent rewards.</p></div><div class="hero-art">${bottle()}<div class="reward-label"><strong>+$0.07</strong><small>for every accepted bottle</small></div></div></section><section class="how-it-works" id="how-it-works"><p class="eyebrow">Small habits, real rewards</p><h2>Your next return starts here.</h2><div class="grid three">${[
+    `<main class="landing"><section class="hero"><div><p class="eyebrow">A little return. A bigger difference.</p><h1>Good for the planet.<br><em>Good for your pocket.</em></h1><p>Drop off labeled bags of recyclable bottles, track processing results, and receive rewards for accepted contents.</p><div class="form-actions"><a class="button" href="#/signup">Start your recycling journey ${icon("arrow")}</a><a class="link" href="#/how-it-works">See how it works</a></div><p class="supporting">7¢ per accepted bottle after processing.</p></div><div class="hero-art">${bottle()}<div class="reward-label"><strong>+$0.07</strong><small>for every accepted bottle</small></div></div></section><section class="how-it-works" id="how-it-works"><p class="eyebrow">Small habits, real rewards</p><h2>Your next return starts here.</h2><div class="grid three">${[
       [
         "01",
-        "Recycle your bottles",
-        "Log in at a Recy machine and deposit your bottles. Each physically accepted bottle earns 7¢.",
+        "Drop off your bags",
+        "Start a session, scan each unique bag label, then hand over the complete drop-off.",
       ],
       [
         "02",
-        "Watch your rewards grow",
-        "See your bottle deposits and wallet credits, with the details of every recycling session.",
+        "Follow processing",
+        "See accepted and rejected contents recorded for each bag at the processing location.",
       ],
       [
         "03",
@@ -176,6 +316,7 @@ function shell(title) {
       ? [
           ["admin/overview", "home", "Overview"],
           ["admin/reviews", "review", "Deposit reviews"],
+          ["admin/bag-drops", "bottle", "Bag processing"],
         ]
       : []),
     ...(finance() ? [["admin/withdrawals", "wallet", "Withdrawals"]] : []),
@@ -194,12 +335,17 @@ function shell(title) {
   ];
   const initial =
     (me.user.first_name?.[0] || "") + (me.user.last_name?.[0] || "");
-  app.innerHTML = `<div class="app-shell"><aside class="sidebar">${logo()}<p class="eyebrow nav-label">${admin ? "Back office" : "Your space"}</p><nav class="nav">${(admin ? adminNav : customer).map(([href, i, name]) => `<a href="#/${href}" class="${current === href ? "active" : ""}" ${current === href ? 'aria-current="page"' : ""}>${icon(i)}${name}</a>`).join("")}</nav><div class="sidebar-footer"><div class="recycle-note">${icon("bottle")}<strong>Small returns. Lasting habits.</strong>Every accepted bottle is another step toward a circular future.</div><div class="user-chip"><div class="avatar">${e(initial)}</div><div><strong>${e(me.user.first_name + " " + me.user.last_name)}</strong><small>${admin ? "Staff workspace" : "Recy member"}</small></div></div></div></aside><section class="workspace"><header class="topbar"><div><button class="mobile-menu" data-action="menu" aria-label="Open navigation">☰</button><span class="breadcrumb">${admin ? "Back office" : "My Recy"} <span aria-hidden="true"> / </span> ${e(title)}</span></div><div class="top-actions">${staff() ? `<a class="link" href="#/${admin ? "overview" : ops() ? "admin/overview" : finance() ? "admin/withdrawals" : "admin/evacuations"}">${admin ? "Customer view" : "Staff workspace"}</a>` : ""}<button data-action="refresh" aria-label="Refresh this page">${icon("transactions")}</button><a href="#/notifications" aria-label="Notifications">${icon("bell")}</a><button data-action="logout">Log out</button><span class="avatar">${e(initial)}</span></div></header><main class="main" id="view"><div class="loading" role="status">Loading ${e(title.toLowerCase())}…</div></main></section></div>`;
+  app.innerHTML = `<div class="app-shell"><aside class="sidebar">${logo()}<p class="eyebrow nav-label">${admin ? "Back office" : "Your space"}</p><nav class="nav">${(admin ? adminNav : customer).map(([href, i, name]) => `<a href="#/${href}" class="${current === href ? "active" : ""}" ${current === href ? 'aria-current="page"' : ""}>${icon(i)}${name}</a>`).join("")}</nav><div class="sidebar-footer"><div class="recycle-note">${icon("bottle")}<strong>Small returns. Lasting habits.</strong>Every accepted bottle is another step toward a circular future.</div><div class="user-chip"><div class="avatar">${e(initial)}</div><div><strong>${e(me.user.first_name + " " + me.user.last_name)}</strong><small>${admin ? "Staff workspace" : "Recy member"}</small></div></div></div></aside><section class="workspace"><header class="topbar"><div><button class="mobile-menu" data-action="menu" aria-label="Open navigation">☰</button><span class="breadcrumb">${admin ? "Back office" : "My Recy"} <span aria-hidden="true"> / </span> ${e(title)}</span></div><div class="top-actions">${staff() ? `<a class="link" href="#/${admin ? "overview" : ops() ? "admin/overview" : finance() ? "admin/withdrawals" : "admin/evacuations"}">${admin ? "Customer view" : "Staff workspace"}</a>` : ""}${!admin ? `<button class="button bag-drop-action" data-action="bag-drop-start" title="Start bottle bag drop-off" aria-label="Start bottle bag drop-off">${icon("scan")}<span class="bag-drop-label">Start bag drop-off</span></button>` : ""}<button data-action="refresh" aria-label="Refresh this page">${icon("transactions")}</button><a href="#/notifications" aria-label="Notifications">${icon("bell")}</a><button data-action="logout">Log out</button><span class="avatar">${e(initial)}</span></div></header><main class="main" id="view"><div class="loading" role="status">Loading ${e(title.toLowerCase())}…</div></main></section></div>`;
 }
 function stat(title, value, note, i = "wallet", featured = false) {
   return `<article class="card stat ${featured ? "featured" : ""}"><div class="stat-top">${title}<span class="stat-icon">${icon(i)}</span></div><span class="value number">${value}</span><p>${note}</p></article>`;
 }
 function depositRows(items) {
+  function bagDropRows(items) {
+    return items.map((s) =>
+      `<tr><td><strong>Bottle bag drop-off</strong><small>#${short(s.id)}</small></td><td>${e(date(s.submitted_at || s.created_at))}</td><td>${number(s.scanned_bag_count ?? s.expected_bag_count)} bags</td><td>${s.accepted_content_count == null ? "Awaiting processing" : `${number(s.accepted_content_count)} accepted · ${number(s.rejected_content_count)} rejected`}</td><td>${money(s.reward_amount_cents)}</td><td>${badge(s.status)}</td><td><button class="link" data-action="bag-drop-detail" data-id="${s.id}">View ${icon("arrow")}</button></td></tr>`,
+    );
+  }
   return items.map(
     (s) =>
       `<tr><td><strong>Bottle deposit</strong><small>#${short(s.id)}</small></td><td>${e(date(s.ended_at || s.started_at))}</td><td>${e(s.machine_code || short(s.machine_id))}</td><td>${s.accepted_count ?? "—"} <small>accepted</small></td><td>${money(s.review_amount_cents || s.reward_total_cents)}</td><td>${badge(s.review_resolution || s.reconciliation_status)}</td><td><button class="link" data-action="deposit-detail" data-id="${s.id}">View ${icon("arrow")}</button></td></tr>`,
@@ -212,20 +358,27 @@ function payoutRows(items, admin = false) {
   );
 }
 async function overview() {
-  const [wallet, summary, records] = await Promise.all([
+  const [wallet, summary, records, bagDrops] = await Promise.all([
     request("/wallet"),
     request("/me/summary"),
     request("/collection-sessions?limit=5"),
+    request("/bag-drops?limit=5"),
   ]);
+  const recent = [...records.items.map((row) => ({ ...row, historyType: "machine" })),
+    ...bagDrops.items.map((row) => ({ ...row, historyType: "bag" }))]
+    .sort((a, b) => new Date(b.submitted_at || b.ended_at || b.created_at || b.started_at) - new Date(a.submitted_at || a.ended_at || a.created_at || a.started_at))
+    .slice(0, 5);
   return (
     pageHeading(
       `Welcome back, ${me.user.first_name}.`,
       "A little progress, with every return.",
-      `<a class="button" href="#/withdraw">Request withdrawal ${icon("arrow")}</a>`,
+      `${button(`${icon("scan")}Start bag drop-off`, "bag-drop-start") }<a class="button secondary" href="#/withdraw">Request withdrawal ${icon("arrow")}</a>`,
     ) +
     `<div class="grid three">${stat("Available balance", money(wallet.available_cents) + '<span class="currency">CAD</span>', "Ready to withdraw · $5 minimum", "wallet", true)}${stat("Reserved for withdrawals", money(wallet.reserved_cents), "Held while your request is processed", "transactions")}${stat("Bottles accepted", number(summary.accepted_bottles), "Across all your recycling sessions", "bottle")}</div>` +
-    `<div class="journey section-gap"><article class="rewards-banner"><div><span class="eyebrow">Your next good habit</span><h2>Every bottle has<br>another chapter.</h2><p>Earn 7¢ for each bottle accepted at a Recy machine. Your next return is a step forward.</p><a class="link" href="#/transactions">See your recycling history ${icon("arrow")}</a></div>${bottle()}</article><article class="card"><div class="card-title"><h2>Your rewards, at a glance</h2>${icon("bottle")}</div><div class="mini-stat"><span>Completed bottle deposits</span><strong>${number(summary.completed_sessions)}</strong></div><div class="mini-stat"><span>Withdrawals paid</span><strong>${money(summary.paid_withdrawals_cents)}</strong></div><div class="mini-stat"><span>Total wallet balance</span><strong>${money(Number(wallet.available_cents) + Number(wallet.reserved_cents))}</strong></div></article></div>` +
-    `<section class="card table-card section-gap"><div class="card-title"><h2>Recent bottle deposits</h2><a class="link" href="#/transactions">View all transactions ${icon("arrow")}</a></div>${table(["Activity", "Date", "Machine", "Bottles", "Reward", "Status", ""], depositRows(records.items))}</section><div class="footer-note"><span>Make every bottle count.</span><span>Rewards are in Canadian dollars · Updated just now</span></div>`
+    `<div class="journey section-gap"><article class="rewards-banner"><div><span class="eyebrow">Your next good habit</span><h2>Every bottle has<br>another chapter.</h2><p>Earn 7¢ for each bottle accepted during processing. Your next bag drop-off is a step forward.</p><a class="link" href="#/transactions">See your recycling history ${icon("arrow")}</a></div>${bottle()}</article><article class="card"><div class="card-title"><h2>Your rewards, at a glance</h2>${icon("bottle")}</div><div class="mini-stat"><span>Completed bottle deposits</span><strong>${number(summary.completed_sessions)}</strong></div><div class="mini-stat"><span>Withdrawals paid</span><strong>${money(summary.paid_withdrawals_cents)}</strong></div><div class="mini-stat"><span>Total wallet balance</span><strong>${money(Number(wallet.available_cents) + Number(wallet.reserved_cents))}</strong></div></article></div>` +
+    `<section class="card table-card section-gap"><div class="card-title"><h2>Recent bottle deposits</h2><a class="link" href="#/transactions">View all transactions ${icon("arrow")}</a></div>${table(["Activity", "Date", "Drop-off", "Contents", "Reward", "Status", ""], recent.map((row) => row.historyType === "bag"
+      ? `<tr><td><strong>Bottle bag drop-off</strong><small>#${short(row.id)}</small></td><td>${e(date(row.submitted_at || row.created_at))}</td><td>${number(row.scanned_bag_count ?? row.expected_bag_count)} bags</td><td>${row.accepted_content_count == null ? "Awaiting processing" : `${number(row.accepted_content_count)} accepted · ${number(row.rejected_content_count)} rejected`}</td><td>${money(row.reward_amount_cents)}</td><td>${badge(row.status)}</td><td><button class="link" data-action="bag-drop-detail" data-id="${row.id}">View ${icon("arrow")}</button></td></tr>`
+      : depositRows([row])[0]))}</section><div class="footer-note"><span>Make every bottle count.</span><span>Rewards are in Canadian dollars · Updated just now</span></div>`
   );
 }
 const filterToolbar = (statuses) =>
@@ -233,10 +386,18 @@ const filterToolbar = (statuses) =>
 async function transactions() {
   let content, items;
   if (activeTab === "deposits") {
-    ({ items } = await request("/collection-sessions" + query()));
+    const [legacy, bags] = await Promise.all([
+      request("/collection-sessions" + query()),
+      request("/bag-drops" + query()),
+    ]);
+    items = [...legacy.items.map((row) => ({ ...row, historyType: "machine" })),
+      ...bags.items.map((row) => ({ ...row, historyType: "bag" }))]
+      .sort((a, b) => new Date(b.submitted_at || b.ended_at || b.created_at || b.started_at) - new Date(a.submitted_at || a.ended_at || a.created_at || a.started_at));
     content = table(
-      ["Activity", "Date", "Machine", "Bottles", "Reward", "Status", ""],
-      depositRows(items),
+      ["Activity", "Date", "Drop-off", "Contents", "Reward", "Status", ""],
+      items.map((row) => row.historyType === "bag"
+        ? `<tr><td><strong>Bottle bag drop-off</strong><small>#${short(row.id)}</small></td><td>${e(date(row.submitted_at || row.created_at))}</td><td>${number(row.scanned_bag_count ?? row.expected_bag_count)} bags</td><td>${row.accepted_content_count == null ? "Awaiting processing" : `${number(row.accepted_content_count)} accepted · ${number(row.rejected_content_count)} rejected`}</td><td>${money(row.reward_amount_cents)}</td><td>${badge(row.status)}</td><td><button class="link" data-action="bag-drop-detail" data-id="${row.id}">View ${icon("arrow")}</button></td></tr>`
+        : depositRows([row])[0]),
     );
   } else if (activeTab === "withdrawals") {
     ({ items } = await request("/payouts" + query()));
@@ -257,7 +418,7 @@ async function transactions() {
       ],
       items.map(
         (t) =>
-          `<tr><td><strong>${e(label(t.kind))}</strong><small>#${short(t.id)}</small></td><td>${e(date(t.created_at))}</td><td class="number ${t.available_delta_cents >= 0 ? "positive" : "negative"}">${t.available_delta_cents > 0 ? "+" : ""}${money(t.available_delta_cents)}</td><td class="number">${money(t.reserved_delta_cents)}</td><td>${money(t.available_after_cents)}</td><td>${t.session_id ? button("View deposit", "deposit-detail", "secondary small", `data-id="${t.session_id}"`) : t.payout_id ? button("View withdrawal", "payout-detail", "secondary small", `data-id="${t.payout_id}"`) : "Correction"}</td></tr>`,
+          `<tr><td><strong>${e(label(t.kind))}</strong><small>#${short(t.id)}</small></td><td>${e(date(t.created_at))}</td><td class="number ${t.available_delta_cents >= 0 ? "positive" : "negative"}">${t.available_delta_cents > 0 ? "+" : ""}${money(t.available_delta_cents)}</td><td class="number">${money(t.reserved_delta_cents)}</td><td>${money(t.available_after_cents)}</td><td>${t.session_id ? button("View deposit", "deposit-detail", "secondary small", `data-id="${t.session_id}"`) : t.bag_drop_session_id ? button("View bag drop-off", "bag-drop-detail", "secondary small", `data-id="${t.bag_drop_session_id}"`) : t.payout_id ? button("View withdrawal", "payout-detail", "secondary small", `data-id="${t.payout_id}"`) : "Correction"}</td></tr>`,
       ),
     );
   }
@@ -320,7 +481,7 @@ async function notifications() {
   const { items } = await request("/notifications" + query());
   return (
     pageHeading("Notifications", "Updates about your rewards and requests.") +
-    `<section class="card">${items.length ? items.map((n) => `<article class="notice"><div><strong>${e(label(n.kind))}</strong><p>${e(date(n.created_at))} · #${short(n.resource_id)}</p></div><div>${n.resource_type === "collection_session" ? button("View", "deposit-detail", "secondary small", `data-id="${n.resource_id}"`) : n.resource_type === "payout_request" ? button("View", "payout-detail", "secondary small", `data-id="${n.resource_id}"`) : ""} ${n.status === "pending" ? button("Mark read", "read-notification", "secondary small", `data-id="${n.id}"`) : "<small>Read</small>"}</div></article>`).join("") + pager(items.length) : empty("You’re all caught up", "Notifications appear here when your records change.")}</section>`
+    `<section class="card">${items.length ? items.map((n) => `<article class="notice"><div><strong>${e(label(n.kind))}</strong><p>${e(date(n.created_at))} · #${short(n.resource_id)}</p></div><div>${n.resource_type === "collection_session" ? button("View", "deposit-detail", "secondary small", `data-id="${n.resource_id}"`) : n.resource_type === "bag_drop_session" ? button("View", "bag-drop-detail", "secondary small", `data-id="${n.resource_id}"`) : n.resource_type === "payout_request" ? button("View", "payout-detail", "secondary small", `data-id="${n.resource_id}"`) : ""} ${n.status === "pending" ? button("Mark read", "read-notification", "secondary small", `data-id="${n.id}"`) : "<small>Read</small>"}</div></article>`).join("") + pager(items.length) : empty("You’re all caught up", "Notifications appear here when your records change.")}</section>`
   );
 }
 function account() {
@@ -386,6 +547,27 @@ async function reviews() {
           `<tr><td>#${short(r.session_id)}<small>${e(date(r.ended_at))}</small></td><td>${e(r.full_name)}</td><td>${e(r.machine_code)}</td><td>${number(r.evidenced_accepted)}</td><td>${badge(r.review_status)}</td><td>${r.resolution ? badge(r.resolution) + "<small>" + money(r.amount_cents) + "</small>" : "—"}</td><td>${button("Review", "review-detail", "secondary small", `data-id="${r.session_id}"`)}</td></tr>`,
       ),
     )}${items.length ? pager(items.length) : ""}</section>`
+  );
+}
+async function bagDropQueue() {
+  const [{ items }, labels] = await Promise.all([
+    request("/admin/bag-drops?status=submitted" + `&limit=${PAGE}&offset=${offset}`),
+    can("administrator") ? request("/admin/bag-labels?limit=100") : Promise.resolve({ items: [] }),
+  ]);
+  return (
+    pageHeading(
+      "Bag processing",
+      "Match drop-off labels to processing-center accepted and rejected counts.",
+      can("administrator") ? button("Issue bag label", "issue-bag-label") : "",
+    ) +
+    `<section class="card table-card">${table(
+      ["Drop-off", "Customer", "Bags", "Status", "Submitted", ""],
+      items.map((row) => `<tr><td>#${short(row.session_id)}</td><td>${e(row.full_name)}</td><td>${number(row.scanned_bag_count)} / ${number(row.expected_bag_count)}</td><td>${badge(row.status)}</td><td>${e(date(row.submitted_at))}</td><td>${button("Enter counts", "bag-process-detail", "secondary small", `data-id="${row.session_id}"`)}</td></tr>`),
+    )}${items.length ? pager(items.length) : ""}</section>` +
+    (can("administrator") ? `<section class="card table-card section-gap"><div class="card-title"><h2>Pre-issued bag labels</h2><span>${number(labels.items.length)} shown</span></div>${table(
+      ["Barcode", "Status", "Issued", ""],
+      labels.items.map((row) => `<tr><td class="code">${e(row.code)}</td><td>${badge(row.status)}</td><td>${e(date(row.issued_at))}</td><td>${row.status === "available" ? button("Retire", "retire-bag-label", "danger small", `data-code="${e(row.code)}"`) : ""}</td></tr>`),
+    )}</section>` : "")
   );
 }
 async function adminWithdrawals() {
@@ -538,7 +720,7 @@ function authPage(type) {
           : "Log in to see your returns, rewards and wallet.";
   app.innerHTML =
     publicHeader() +
-    `<main class="auth-layout"><section class="card"><p class="eyebrow">Your recycling journey</p><h1 class="section-gap">${title}</h1><p class="intro">${intro}</p><div data-error></div><form id="auth-form" data-type="${type}">${signup ? `<div class="field-row">${field("first_name", "First name", "text", 'required autocomplete="given-name" maxlength="100"')}${field("last_name", "Last name", "text", 'required autocomplete="family-name" maxlength="100"')}</div>` : ""}${signup || recover ? field("email", "Email", "email", 'required autocomplete="email"') : ""}${signup ? field("phone", "Phone number", "tel", 'required placeholder="+16045550123" autocomplete="tel"') + '<p class="supporting">Use your international country code. Verify your phone after confirming your email to enable phone login.</p>' : ""}${type === "login" ? field("identifier", "Email or verified phone", "text", 'required autocomplete="username"') : ""}${signup || type === "login" || reset ? field("password", reset ? "New password" : "Password", "password", `required minlength="8" maxlength="1024" autocomplete="${type === "login" ? "current-password" : "new-password"}"`) + `<button class="link" data-action="toggle-password" type="button">Show password</button>` : ""}${signup || reset ? field("confirm_password", "Confirm password", "password", 'required minlength="8" autocomplete="new-password"') : ""}${verify ? select("type", "Verification type", option("email", "Email confirmation") + option("recovery", "Password recovery") + option("phone_change", "Phone verification")) + field("contact", "Email or phone", "text", "required", verificationContact) + field("token", "Verification code", "text", 'required autocomplete="one-time-code" maxlength="300"') : ""}<div class="form-actions"><button class="button" type="submit">${signup ? "Create account" : recover ? "Send recovery instructions" : verify ? "Verify account" : reset ? "Save new password" : "Log in"} ${icon("arrow")}</button></div></form><p class="auth-switch">${signup ? 'Already have an account? <a class="link" href="#/login">Log in</a>' : type === "login" ? 'New to Recy? <a class="link" href="#/signup">Create account</a><br><br><a class="link" href="#/recover">Forgot password?</a>' : '<a class="link" href="#/login">Back to log in</a>'}</p>${signup ? '<p class="supporting">Bottle rewards are credited after your machine session is submitted. Withdrawals start at $5 CAD with no fees.</p>' : ""}</section></main>` +
+    `<main class="auth-layout"><section class="card"><p class="eyebrow">Your recycling journey</p><h1 class="section-gap">${title}</h1><p class="intro">${intro}</p><div data-error></div><form id="auth-form" data-type="${type}">${signup ? `<div class="field-row">${field("first_name", "First name", "text", 'required autocomplete="given-name" maxlength="100"')}${field("last_name", "Last name", "text", 'required autocomplete="family-name" maxlength="100"')}</div>` : ""}${signup || recover ? field("email", "Email", "email", 'required autocomplete="email"') : ""}${signup ? field("phone", "Phone number", "tel", 'required placeholder="+16045550123" autocomplete="tel"') + '<p class="supporting">Use your international country code. Verify your phone after confirming your email to enable phone login.</p>' : ""}${type === "login" ? field("identifier", "Email or verified phone", "text", 'required autocomplete="username"') : ""}${signup || reset ? field("password", reset ? "New password" : "Password", "password", `required minlength="8" maxlength="1024" autocomplete="${type === "login" ? "current-password" : "new-password"}"`) + `<button class="link" data-action="toggle-password" type="button">Show password</button>` : ""}${signup || reset ? field("confirm_password", "Confirm password", "password", 'required minlength="8" autocomplete="new-password"') : ""}${verify ? select("type", "Verification type", option("email", "Email confirmation") + option("recovery", "Password recovery") + option("phone_change", "Phone verification")) + field("contact", "Email or phone", "text", "required", verificationContact) + field("token", "Verification code", "text", 'required autocomplete="one-time-code" maxlength="300"') : ""}<div class="form-actions"><button class="button" type="submit">${signup ? "Create account" : recover ? "Send recovery instructions" : verify ? "Verify account" : reset ? "Save new password" : "Log in"} ${icon("arrow")}</button></div></form><p class="auth-switch">${signup ? 'Already have an account? <a class="link" href="#/login">Log in</a>' : type === "login" ? 'New to Recy? <a class="link" href="#/signup">Create account</a><br><br><a class="link" href="#/recover">Forgot password?</a>' : '<a class="link" href="#/login">Back to log in</a>'}</p>${signup ? '<p class="supporting">Bag rewards are credited after processing records accepted contents. Withdrawals start at $5 CAD with no fees.</p>' : ""}</section></main>` +
     publicFooter();
 }
 async function depositDetail(id) {
@@ -555,6 +737,38 @@ async function depositDetail(id) {
           `<tr><td class="code">${e(b.upc)}</td><td>${badge(b.status)}</td><td>${e(label(b.reason_code))}</td></tr>`,
       ),
     )}<p class="supporting">Showing up to 100 bottle records. A review preserves the original records and creates a separate correction when needed.</p><div class="form-actions">${button("Get help with this deposit", "new-support", "secondary", `data-session="${id}"`)}</div>`,
+  );
+}
+async function bagDropDetail(id, admin = false) {
+  const session = await request((admin ? "/admin/bag-drops/" : "/bag-drops/") + id);
+  const pending = admin && can("administrator") && session.status === "submitted";
+  const body = `${badge(session.status)}${details({
+    Customer: session.full_name || me.user.first_name + " " + me.user.last_name,
+    "Bags dropped off": `${session.scanned_bag_count ?? session.bags.length} / ${session.expected_bag_count}`,
+    Submitted: date(session.submitted_at),
+    "Accepted contents": session.processed_at == null ? "Awaiting processing" : number(session.accepted_content_count),
+    "Rejected contents": session.processed_at == null ? "Awaiting processing" : number(session.rejected_content_count),
+    Reward: money(session.reward_amount_cents),
+    Processed: date(session.processed_at),
+  })}<h3>Bag labels and processing counts</h3>${table(
+    ["Label barcode", "Accepted contents", "Rejected contents", "Processed"],
+    session.bags.map((bag) => `<tr><td class="code">${e(bag.label_code)}</td><td>${bag.accepted_count == null ? "—" : number(bag.accepted_count)}</td><td>${bag.rejected_count == null ? "—" : number(bag.rejected_count)}</td><td>${date(bag.processed_at)}</td></tr>`),
+  )}${pending ? `<form id="bag-processing-form"><p class="supporting">Enter the processing-center counts for every scanned bag. Credit is calculated at 7¢ per accepted bottle and posted once.</p><div class="scroll-list">${session.bags.map((bag, index) => `<fieldset class="bag-processing-row"><legend>${e(bag.label_code)}</legend>${field(`accepted_${index}`, "Accepted", "number", 'required min="0" max="100000" step="1" inputmode="numeric"')}${field(`rejected_${index}`, "Rejected", "number", 'required min="0" max="100000" step="1" inputmode="numeric"')}</fieldset>`).join("")}</div>${submitButton("Record processing and credit")}</form>` : ""}<div class="form-actions">${button("Get help with this drop-off", "new-support", "secondary", `data-bag-session="${id}"`)}</div>`;
+  modal(
+    (admin ? "Process" : "Bag drop-off") + " #" + short(id),
+    body,
+    pending ? async (data, key) => {
+      const bags = session.bags.map((bag, index) => ({
+        code: bag.label_code,
+        accepted_count: Number(data[`accepted_${index}`]),
+        rejected_count: Number(data[`rejected_${index}`]),
+      }));
+      await request(`/admin/bag-drops/${id}/processing`, {
+        method: "POST",
+        key,
+        body: { bags },
+      });
+    } : undefined,
   );
 }
 async function payoutDetail(id, admin) {
@@ -738,7 +952,7 @@ async function newEvacuation(machineId) {
         .filter((d) => d.active)
         .map((d) => option(d.id, d.name))
         .join(""),
-    )}${select("collector_id", "Assigned collector", collectors.map((p) => option(p.id, p.first_name + " " + p.last_name)).join(""))}${field("scheduled_at", "Pickup date and time", "datetime-local", "required")}${textarea("notes", "Pickup instructions", false)}<p class="supporting">Confirm emptying only after the machine has been completely emptied. Capacity will reset at that confirmation, while lifetime counts stay intact.</p>${submitButton("Schedule pickup")}</form>`,
+    )}${select("collector_id", "Assigned collector", collectors.map((p) => option(p.id, p.first_name + " " + plast_name)).join(""))}${field("scheduled_at", "Pickup date and time", "datetime-local", "required")}${textarea("notes", "Pickup instructions", false)}<p class="supporting">Confirm emptying only after the machine has been completely emptied. Capacity will reset at that confirmation, while lifetime counts stay intact.</p>${submitButton("Schedule pickup")}</form>`,
     async (data, key) => {
       data.scheduled_at = new Date(data.scheduled_at).toISOString();
       await request("/admin/evacuations", { method: "POST", key, body: data });
@@ -807,6 +1021,47 @@ async function action(name, target) {
   const id = target.dataset.id;
   if (name === "close-dialog") {
     dialog.close();
+    return;
+  }
+  if (name === "bag-drop-start") return bagDropCountForm();
+  if (name === "bag-camera-start") return startBagCamera();
+  if (name === "bag-drop-submit") return submitBagDrop();
+  if (name === "bag-drop-cancel") {
+    if (bagDrop) {
+      await request(`/bag-drops/${bagDrop.id}/cancel`, {
+        method: "POST",
+        body: {},
+      });
+      bagDrop.finished = true;
+    }
+    dialog.close();
+    toast("Bag drop-off cancelled.");
+    return route();
+  }
+  if (name === "bag-drop-detail") return bagDropDetail(id);
+  if (name === "bag-process-detail") return bagDropDetail(id, true);
+  if (name === "issue-bag-label") {
+    modal(
+      "Issue a pre-labeled bag",
+      `<form>${field("code", "Unique label barcode", "text", 'required minlength="4" maxlength="80" pattern="[A-Za-z0-9-]+" autocomplete="off"')}${submitButton("Issue label")}</form>`,
+      async (data, key) => {
+        await request("/admin/bag-labels", { method: "POST", key, body: data });
+      },
+    );
+    return;
+  }
+  if (name === "retire-bag-label") {
+    const code = target.dataset.code;
+    modal(
+      "Retire bag label",
+      `<form><p class="supporting">Retire unused label ${e(code)}. Retired labels cannot be scanned into a drop-off.</p>${submitButton("Retire label")}</form>`,
+      async () => {
+        await request(`/admin/bag-labels/${encodeURIComponent(code)}/retire`, {
+          method: "POST",
+          body: {},
+        });
+      },
+    );
     return;
   }
   if (name === "menu") {
@@ -929,9 +1184,9 @@ async function action(name, target) {
   if (name === "new-support") {
     modal(
       "Open a support case",
-      `<form>${select("category", "What do you need help with?", ["missing_credit", "bottle_dispute", "payout_problem", "account_recovery"].map((c) => option(c, label(c))).join(""))}${field("session_id", "Session ID (optional)", "text", "", target.dataset.session || "")}${field("payout_id", "Withdrawal ID (optional)", "text")}${textarea("description", "Tell us what happened")}${submitButton("Submit case")}</form>`,
+      `<form>${select("category", "What do you need help with?", ["missing_credit", "bottle_dispute", "payout_problem", "account_recovery"].map((c) => option(c, label(c))).join(""))}${field("session_id", "Session ID (optional)", "text", "", target.dataset.session || "")}${field("bag_drop_session_id", "Bag drop-off ID (optional)", "text", "", target.dataset.bagSession || "")}${field("payout_id", "Withdrawal ID (optional)", "text")}${textarea("description", "Tell us what happened")}${submitButton("Submit case")}</form>`,
       async (data, key) => {
-        for (const f of ["session_id", "payout_id"])
+        for (const f of ["session_id", "bag_drop_session_id", "payout_id"])
           if (!data[f]) delete data[f];
         await request("/support-cases", { method: "POST", key, body: data });
       },
@@ -1153,6 +1408,7 @@ document.addEventListener("submit", async (event) => {
     if (type === "login") {
       await request("/auth/login", { method: "POST", body: data });
       me = await request("/me");
+      promptBagDrop = true;
       location.hash = "/overview";
     }
     if (type === "recover") {
@@ -1230,7 +1486,7 @@ async function route() {
   if (current === "help") {
     app.innerHTML =
       publicHeader() +
-      `<main class="privacy"><h1>Help with your Recy account</h1><section class="card section-gap"><h2>Recycling and rewards</h2><p class="supporting">Each eligible, physically accepted bottle earns 7¢ CAD. Your machine ends its session after 30 seconds without a new scan and submits its records. Credits normally appear within one minute of backend submission; some sessions need review.</p><h2 class="section-gap">Withdrawals</h2><p class="supporting">Request $5 or more to an Interac email, with no fees. Manual processing targets 24 hours. Reserved funds are held for your request and released if a pending request is cancelled or an unpaid request is rejected.</p><h2 class="section-gap">Need help with a record?</h2><p class="supporting">Log in and open Support to submit a case linked to your deposit or withdrawal. For password recovery, use the forgot-password link.</p><div class="form-actions"><a class="button" href="#/support">Open support</a><a class="button secondary" href="#/recover">Recover account</a></div></section></main>` +
+      `<main class="privacy"><h1>Help with your Recy account</h1><section class="card section-gap"><h2>Bag drop-offs and rewards</h2><p class="supporting">Start a bag drop-off after login, enter the number of bags and scan each unique issued label before submitting. Your wallet is credited after the processing location records accepted and rejected contents. Each accepted bottle earns 7¢ CAD; rejected contents do not earn credit.</p><h2 class="section-gap">Withdrawals</h2><p class="supporting">Request $5 or more to an Interac email, with no fees. Manual processing targets 24 hours. Reserved funds are held for your request and released if a pending request is cancelled or an unpaid request is rejected.</p><h2 class="section-gap">Need help with a record?</h2><p class="supporting">Log in and open Support to submit a case linked to your bag drop-off or withdrawal. For password recovery, use the forgot-password link.</p><div class="form-actions"><a class="button" href="#/support">Open support</a><a class="button secondary" href="#/recover">Recover account</a></div></section></main>` +
       publicFooter();
     return;
   }
@@ -1270,7 +1526,13 @@ async function route() {
   shell(title);
   try {
     const html = await view();
-    if (ticket === generation) document.querySelector("#view").innerHTML = html;
+    if (ticket === generation) {
+      document.querySelector("#view").innerHTML = html;
+      if (promptBagDrop && current === "overview") {
+        promptBagDrop = false;
+        bagDropPrompt();
+      }
+    }
   } catch (error) {
     if (ticket === generation) {
       document.querySelector("#view").innerHTML =
