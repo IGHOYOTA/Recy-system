@@ -196,16 +196,18 @@ class ApplicationAPITests(unittest.TestCase):
         self.assertEqual(self.request('/api/v1/bag-drops/'+next_session['id']+'/bags','POST',
             {'code':codes[0]},token='user')[0],409)
 
-    def test_bag_drop_submission_and_processing_require_every_bag(self):
+    def test_bag_drop_submission_uses_scanned_bag_count(self):
         code,label=self.request('/api/v1/admin/bag-labels','POST',{'code':'BAG-0003'},token='staff',key='label-three')
         self.assertEqual(code,201,label)
-        code,session=self.request('/api/v1/bag-drops','POST',{'bag_count':2},token='user',key='bag-drop-two')
+        code,session=self.request('/api/v1/bag-drops','POST',{},token='user',key='bag-drop-two')
         self.assertEqual(code,201,session)
         base='/api/v1/bag-drops/'+session['id']
         self.request(base+'/bags','POST',{'code':'BAG-0003'},token='user')
-        self.assertEqual(self.request(base+'/submit','POST',{},token='user')[0],409)
-        self.assertEqual(self.request('/api/v1/admin/bag-drops/'+session['id']+'/processing','POST',
-            {'bags':[{'code':'BAG-0003','accepted_count':1,'rejected_count':0}]},token='staff',key='incomplete')[0],409)
+        submitted=self.request(base+'/submit','POST',{},token='user')
+        self.assertEqual(submitted[0],200,submitted[1])
+        processed=self.request('/api/v1/admin/bag-drops/'+session['id']+'/processing','POST',
+            {'bags':[{'code':'BAG-0003','accepted_count':1,'rejected_count':0}]},token='staff',key='one-bag')
+        self.assertEqual(processed[0],200,processed[1])
 
     def test_machine_provisioning_key_rotation_and_revocation(self):
         body={'machine_code':'NEW','name':'New machine','status':'active','operating_mode':'live'}

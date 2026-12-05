@@ -109,7 +109,8 @@ class AppService:
                   (kind,principal,operation,key,digest(body),resource,resource_id))
 
     def start_bag_drop(self, user_id, body, key):
-        count=integer(body.get('bag_count'),'bag_count',1,100)
+        count=body.get('bag_count',100)
+        count=integer(count,'bag_count',1,100)
         normalized={'bag_count':count}
         with self.db.connect() as c:
             old=self.replay(c,'user',user_id,'bag_drop_start',key,normalized)
@@ -153,11 +154,11 @@ class AppService:
             require(session['status']=='scanning','Bag drop-off is closed',409,'bag_drop_closed')
             count=c.execute('SELECT count(*) AS count FROM app.bag_drop_items WHERE session_id=%s',
                             (session['id'],)).fetchone()['count']
-            require(count==session['expected_bag_count'],'Scan every bag label before submitting',409,'bag_count_mismatch')
+            require(count>0,'Scan at least one bag label before ending the drop-off',409,'bag_count_mismatch')
             c.execute("UPDATE app.bag_labels SET status='redeemed',reserved_session_id=NULL,redeemed_session_id=%s WHERE reserved_session_id=%s",
                       (session['id'],session['id']))
-            row=c.execute("UPDATE app.bag_drop_sessions SET status='submitted',submitted_at=now(),updated_at=now() WHERE id=%s RETURNING *",
-                          (session['id'],)).fetchone()
+            row=c.execute("UPDATE app.bag_drop_sessions SET expected_bag_count=%s,status='submitted',submitted_at=now(),updated_at=now() WHERE id=%s RETURNING *",
+                          (count,session['id'])).fetchone()
             self.audit(c,'user',user_id,'bag_drop_submitted','bag_drop_session',session['id'],{'bag_count':count})
             c.execute('''INSERT INTO app.notifications(user_id,kind,resource_type,resource_id,channel,deduplication_key)
                 VALUES (%s,'bag_drop_submitted','bag_drop_session',%s,'in_app',%s)
