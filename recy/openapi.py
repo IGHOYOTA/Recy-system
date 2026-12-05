@@ -73,7 +73,7 @@ def request_schemas():
         '/auth/signup':object_schema({'first_name':string,'last_name':string,'email':contact,'phone':phone,'password':password},
                                      ['first_name','last_name','email','phone','password']),
         '/auth/login':login,'/collection-sessions':login,
-        '/bag-drops':object_schema({'bag_count':{'type':'integer','minimum':1,'maximum':100}},['bag_count']),
+        '/bag-drops':object_schema({'bag_count':{'type':'integer','minimum':1,'maximum':100}},[]),
         '/bag-drops/{session_id}/bags':object_schema({'code':{'type':'string','pattern':'^[A-Z0-9-]{4,80}$'}},['code']),
         '/bag-drops/{session_id}/submit':object_schema({}),
         '/bag-drops/{session_id}/cancel':object_schema({}),

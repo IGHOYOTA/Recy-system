@@ -5,7 +5,6 @@ const hints = new Map([
   [
     DecodeHintType.POSSIBLE_FORMATS,
     [
-      BarcodeFormat.QR_CODE,
       BarcodeFormat.CODE_128,
       BarcodeFormat.CODE_39,
       BarcodeFormat.EAN_13,
@@ -13,6 +12,7 @@ const hints = new Map([
       BarcodeFormat.UPC_A,
       BarcodeFormat.UPC_E,
       BarcodeFormat.ITF,
+      BarcodeFormat.QR_CODE,
     ],
   ],
   [DecodeHintType.TRY_HARDER, true],
