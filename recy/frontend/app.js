@@ -280,240 +280,46 @@ function publicHeader() {
 }
 const publicFooter = () =>
   `<footer class="public-footer"><span>Recy · Make every bottle count.</span><span>All rewards in CAD · <a href="#/help">Help</a></span></footer>`;
-function landing() {
-  app.innerHTML =
-    publicHeader() +
-    `<main class="landing"><section class="hero"><div><p class="eyebrow">A little return. A bigger difference.</p><h1>Good for the planet.<br><em>Good for your pocket.</em></h1><p>Drop off labeled bags of recyclable bottles, track processing results, and receive rewards for accepted contents.</p><div class="form-actions"><a class="button" href="#/signup">Start your recycling journey ${icon("arrow")}</a><a class="link" href="#/how-it-works">See how it works</a></div><p class="supporting">7¢ per accepted bottle after processing.</p></div><div class="hero-art">${bottle()}<div class="reward-label"><strong>+$0.07</strong><small>for every accepted bottle</small></div></div></section><section class="how-it-works" id="how-it-works"><p class="eyebrow">Small habits, real rewards</p><h2>Your next return starts here.</h2><div class="grid three">${[
-      [
-        "01",
-        "Drop off your bags",
-        "Start a session, scan each unique bag label, then hand over the complete drop-off.",
-      ],
-      [
-        "02",
-        "Follow processing",
-        "See accepted and rejected contents recorded for each bag at the processing location.",
-      ],
-      [
-        "03",
-        "Request your withdrawal",
-        "Withdraw $5 or more to your Interac email. No fees, with manual processing within 24 hours.",
-      ],
-    ]
-      .map(
-        ([n, t, d]) =>
-          `<article class="card step"><span class="step-number">${n}</span><h3>${t}</h3><p>${d}</p></article>`,
-      )
-      .join("")}</div></section></main>` +
-    publicFooter();
+function authPage(type) {
+  const signup = type === "signup";
+  app.innerHTML = publicHeader() +
+    `<main class="auth-layout"><section class="card"><div data-error></div><h1>${signup ? "Create your Recy account" : "Welcome back"}</h1><p class="intro">${signup ? "Join Recy and start tracking bag drop-off rewards." : "Sign in to manage your bag drop-offs and wallet."}</p><form id="auth-form" data-type="${type}">${signup ? `<div class="field-row">${field("first_name", "First name", "text", 'required maxlength="100" autocomplete="given-name"')}${field("last_name", "Last name", "text", 'required maxlength="100" autocomplete="family-name"')}</div>${field("phone", "Phone number", "tel", 'required placeholder="+16045550123" autocomplete="tel"')}` : ""}${field(signup ? "email" : "identifier", signup ? "Email address" : "Email or phone", "text", `required maxlength="254" autocomplete="${signup ? "email" : "username"}"`)}${field("password", "Password", "password", 'required minlength="8" maxlength="1024" autocomplete="' + (signup ? "new-password" : "current-password") + '"')}<button class="button" type="submit">${signup ? "Create account" : "Log in"}</button></form><p class="auth-switch">${signup ? 'Already have an account? <a href="#/login">Log in</a>' : 'New to Recy? <a href="#/signup">Create account</a>'}</p></section></main>` + publicFooter();
+  const form = document.querySelector("#auth-form");
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const submit = form.querySelector('[type="submit"]');
+    submit.disabled = true;
+    form.closest(".card").querySelector("[data-error]").innerHTML = "";
+    try {
+      const values = formData(form);
+      if (signup) {
+        await request("/auth/signup", { method: "POST", body: values, key: crypto.randomUUID() });
+        form.closest(".card").innerHTML = `<h1>Check your email</h1><p class="intro">Your account was created. Confirm the verification email, then sign in.</p><div class="form-actions"><a class="button" href="#/login">Continue to login</a></div>`;
+      } else {
+        await request("/auth/login", { method: "POST", body: values, key: crypto.randomUUID() });
+        location.hash = "#/overview";
+      }
+    } catch (error) {
+      errorMessage(error, form.closest(".card"));
+    } finally {
+      if (submit) submit.disabled = false;
+    }
+  });
 }
-function shell(title) {
-  const admin = current.startsWith("admin/");
-  const customer = [
-    ["overview", "home", "Overview"],
-    ["transactions", "transactions", "Transactions"],
-    ["withdraw", "wallet", "Withdraw"],
-    ["notifications", "bell", "Notifications"],
-    ["support", "help", "Support"],
-    ["account", "user", "Account"],
-  ];
-  const adminNav = [
-    ...(ops()
-      ? [
-          ["admin/overview", "home", "Overview"],
-          ["admin/reviews", "review", "Deposit reviews"],
-          ["admin/bag-drops", "bottle", "Bag processing"],
-        ]
-      : []),
-    ...(finance() ? [["admin/withdrawals", "wallet", "Withdrawals"]] : []),
-    ...(ops() ? [["admin/machines", "machine", "Machines"]] : []),
-    ...(ops() || can("collector") || can("depot_receiver")
-      ? [
-          ["admin/evacuations", "truck", "Evacuations"],
-          ["admin/depots", "pin", "Receiving depots"],
-        ]
-      : []),
-    ...(finance() ? [["admin/support", "help", "Support queue"]] : []),
-    ...(ops() ? [["admin/audit", "review", "Audit log"]] : []),
-    ...(can("administrator")
-      ? [["admin/settings", "settings", "Staff & machines"]]
-      : []),
-  ];
-  const initial =
-    (me.user.first_name?.[0] || "") + (me.user.last_name?.[0] || "");
-  app.innerHTML = `<div class="app-shell"><aside class="sidebar">${logo()}<p class="eyebrow nav-label">${admin ? "Back office" : "Your space"}</p><nav class="nav">${(admin ? adminNav : customer).map(([href, i, name]) => `<a href="#/${href}" class="${current === href ? "active" : ""}" ${current === href ? 'aria-current="page"' : ""}>${icon(i)}${name}</a>`).join("")}</nav><div class="sidebar-footer"><div class="recycle-note">${icon("bottle")}<strong>Small returns. Lasting habits.</strong>Every accepted bottle is another step toward a circular future.</div><div class="user-chip"><div class="avatar">${e(initial)}</div><div><strong>${e(me.user.first_name + " " + me.user.last_name)}</strong><small>${admin ? "Staff workspace" : "Recy member"}</small></div></div></div></aside><section class="workspace"><header class="topbar"><div><button class="mobile-menu" data-action="menu" aria-label="Open navigation">☰</button><span class="breadcrumb">${admin ? "Back office" : "My Recy"} <span aria-hidden="true"> / </span> ${e(title)}</span></div><div class="top-actions">${staff() ? `<a class="link" href="#/${admin ? "overview" : ops() ? "admin/overview" : finance() ? "admin/withdrawals" : "admin/evacuations"}">${admin ? "Customer view" : "Staff workspace"}</a>` : ""}${!admin ? `<button class="button bag-drop-action" data-action="bag-drop-start" title="Start bottle bag drop-off" aria-label="Start bottle bag drop-off">${icon("scan")}<span class="bag-drop-label">Start bag drop-off</span></button>` : ""}<button data-action="refresh" aria-label="Refresh this page">${icon("transactions")}</button><a href="#/notifications" aria-label="Notifications">${icon("bell")}</a><button data-action="logout">Log out</button><span class="avatar">${e(initial)}</span></div></header><main class="main" id="view"><div class="loading" role="status">Loading ${e(title.toLowerCase())}…</div></main></section></div>`;
-}
-function stat(title, value, note, i = "wallet", featured = false) {
-  return `<article class="card stat ${featured ? "featured" : ""}"><div class="stat-top">${title}<span class="stat-icon">${icon(i)}</span></div><span class="value number">${value}</span><p>${note}</p></article>`;
-}
-function depositRows(items) {
-  function bagDropRows(items) {
-    return items.map((s) =>
-      `<tr><td><strong>Bottle bag drop-off</strong><small>#${short(s.id)}</small></td><td>${e(date(s.submitted_at || s.created_at))}</td><td>${number(s.scanned_bag_count ?? s.expected_bag_count)} bags</td><td>${s.accepted_content_count == null ? "Awaiting processing" : `${number(s.accepted_content_count)} accepted · ${number(s.rejected_content_count)} rejected`}</td><td>${money(s.reward_amount_cents)}</td><td>${badge(s.status)}</td><td><button class="link" data-action="bag-drop-detail" data-id="${s.id}">View ${icon("arrow")}</button></td></tr>`,
-    );
-  }
-  return items.map(
-    (s) =>
-      `<tr><td><strong>Bottle deposit</strong><small>#${short(s.id)}</small></td><td>${e(date(s.ended_at || s.started_at))}</td><td>${e(s.machine_code || short(s.machine_id))}</td><td>${s.accepted_count ?? "—"} <small>accepted</small></td><td>${money(s.review_amount_cents || s.reward_total_cents)}</td><td>${badge(s.review_resolution || s.reconciliation_status)}</td><td><button class="link" data-action="deposit-detail" data-id="${s.id}">View ${icon("arrow")}</button></td></tr>`,
-  );
-}
-function payoutRows(items, admin = false) {
-  return items.map(
-    (p) =>
-      `<tr><td><strong>${money(p.amount_cents)}</strong><small>#${short(p.id)}</small></td><td>${e(p.destination_email)}</td><td>${e(date(p.requested_at))}</td><td>${badge(p.status)}</td><td>${e(date(p.processing_due_at))}</td><td><button class="link" data-action="${admin ? "admin-payout-detail" : "payout-detail"}" data-id="${p.id}">View ${icon("arrow")}</button></td></tr>`,
-  );
-}
-async function overview() {
-  const [wallet, summary, records, bagDrops] = await Promise.all([
-    request("/wallet"),
-    request("/me/summary"),
-    request("/collection-sessions?limit=5"),
-    request("/bag-drops?limit=5"),
-  ]);
-  const recent = [...records.items.map((row) => ({ ...row, historyType: "machine" })),
-    ...bagDrops.items.map((row) => ({ ...row, historyType: "bag" }))]
-    .sort((a, b) => new Date(b.submitted_at || b.ended_at || b.created_at || b.started_at) - new Date(a.submitted_at || a.ended_at || a.created_at || a.started_at))
-    .slice(0, 5);
-  return (
-    pageHeading(
-      `Welcome back, ${me.user.first_name}.`,
-      "A little progress, with every return.",
-      `${button(`${icon("scan")}Start bag drop-off`, "bag-drop-start") }<a class="button secondary" href="#/withdraw">Request withdrawal ${icon("arrow")}</a>`,
-    ) +
-    `<div class="grid three">${stat("Available balance", money(wallet.available_cents) + '<span class="currency">CAD</span>', "Ready to withdraw · $5 minimum", "wallet", true)}${stat("Reserved for withdrawals", money(wallet.reserved_cents), "Held while your request is processed", "transactions")}${stat("Bottles accepted", number(summary.accepted_bottles), "Across all your recycling sessions", "bottle")}</div>` +
-    `<div class="journey section-gap"><article class="rewards-banner"><div><span class="eyebrow">Your next good habit</span><h2>Every bottle has<br>another chapter.</h2><p>Earn 7¢ for each bottle accepted during processing. Your next bag drop-off is a step forward.</p><a class="link" href="#/transactions">See your recycling history ${icon("arrow")}</a></div>${bottle()}</article><article class="card"><div class="card-title"><h2>Your rewards, at a glance</h2>${icon("bottle")}</div><div class="mini-stat"><span>Completed bottle deposits</span><strong>${number(summary.completed_sessions)}</strong></div><div class="mini-stat"><span>Withdrawals paid</span><strong>${money(summary.paid_withdrawals_cents)}</strong></div><div class="mini-stat"><span>Total wallet balance</span><strong>${money(Number(wallet.available_cents) + Number(wallet.reserved_cents))}</strong></div></article></div>` +
-    `<section class="card table-card section-gap"><div class="card-title"><h2>Recent bottle deposits</h2><a class="link" href="#/transactions">View all transactions ${icon("arrow")}</a></div>${table(["Activity", "Date", "Drop-off", "Contents", "Reward", "Status", ""], recent.map((row) => row.historyType === "bag"
-      ? `<tr><td><strong>Bottle bag drop-off</strong><small>#${short(row.id)}</small></td><td>${e(date(row.submitted_at || row.created_at))}</td><td>${number(row.scanned_bag_count ?? row.expected_bag_count)} bags</td><td>${row.accepted_content_count == null ? "Awaiting processing" : `${number(row.accepted_content_count)} accepted · ${number(row.rejected_content_count)} rejected`}</td><td>${money(row.reward_amount_cents)}</td><td>${badge(row.status)}</td><td><button class="link" data-action="bag-drop-detail" data-id="${row.id}">View ${icon("arrow")}</button></td></tr>`
-      : depositRows([row])[0]))}</section><div class="footer-note"><span>Make every bottle count.</span><span>Rewards are in Canadian dollars · Updated just now</span></div>`
-  );
-}
-const filterToolbar = (statuses) =>
-  `<form id="filters" class="toolbar"><label>From (UTC)<input name="from" type="date" value="${e(filters.from || "")}"></label><label>To (UTC)<input name="to" type="date" value="${e(filters.to || "")}"></label><label>Status<select name="status"><option value="">All statuses</option>${statuses.map((s) => `<option value="${s}" ${filters.status === s ? "selected" : ""}>${label(s)}</option>`).join("")}</select></label><button class="button secondary small" type="submit">Apply filters</button><button type="button" class="link" data-action="reset-filters">Reset</button></form>`;
-async function transactions() {
-  let content, items;
-  if (activeTab === "deposits") {
-    const [legacy, bags] = await Promise.all([
-      request("/collection-sessions" + query()),
-      request("/bag-drops" + query()),
-    ]);
-    items = [...legacy.items.map((row) => ({ ...row, historyType: "machine" })),
-      ...bags.items.map((row) => ({ ...row, historyType: "bag" }))]
-      .sort((a, b) => new Date(b.submitted_at || b.ended_at || b.created_at || b.started_at) - new Date(a.submitted_at || a.ended_at || a.created_at || a.started_at))
-      .slice(0, 100);
-    content = `<div class="card-title"><h2>Bottle deposits</h2><a class="link" href="#/transactions">View all transactions ${icon("arrow")}</a></div>${table(["Activity", "Date", "Drop-off", "Contents", "Reward", "Status", ""], items.map((row) => row.historyType === "bag"
-      ? `<tr><td><strong>Bottle bag drop-off</strong><small>#${short(row.id)}</small></td><td>${e(date(row.submitted_at || row.created_at))}</td><td>${number(row.scanned_bag_count ?? row.expected_bag_count)} bags</td><td>${row.accepted_content_count == null ? "Awaiting processing" : `${number(row.accepted_content_count)} accepted · ${number(row.rejected_content_count)} rejected`}</td><td>${money(row.reward_amount_cents)}</td><td>${badge(row.status)}</td><td><button class="link" data-action="bag-drop-detail" data-id="${row.id}">View ${icon("arrow")}</button></td></tr>`
-      : depositRows([row])[0]))}`;
-  } else {
-    const response = await request("/bag-drops" + query());
-    items = response.items;
-    content = items.length
-      ? table(["Activity", "Date", "Bags", "Contents", "Reward", "Status", ""], items.map((s) => `<tr><td><strong>Bottle bag drop-off</strong><small>#${short(s.id)}</small></td><td>${e(date(s.submitted_at || s.created_at))}</td><td>${number(s.scanned_bag_count ?? s.expected_bag_count)} bags</td><td>${s.accepted_content_count == null ? "Awaiting processing" : `${number(s.accepted_content_count)} accepted · ${number(s.rejected_content_count)} rejected`}</td><td>${money(s.reward_amount_cents)}</td><td>${badge(s.status)}</td><td><button class="link" data-action="bag-drop-detail" data-id="${s.id}">View ${icon("arrow")}</button></td></tr>`))
-      : empty("No recent bag drops", "Your bag drop-offs will appear here when there is activity.");
-  }
-  return (
-    `<div class="page-heading"><div><h1>${e(activeTab === "deposits" ? "Bottle deposits" : "Bag drop-offs")}</h1><p>${e(activeTab === "deposits" ? "Track your bottle deposits and rewards." : "Manage and review your bag drop-offs.")}</p></div><div class="heading-actions">${staff() && activeTab === "deposits" ? button("Start bag drop-off", "bag-drop-start") : ""}</div></div>` +
-    (activeTab === "deposits" ? filterToolbar(["pending", "processing", "completed", "cancelled"]) : "") +
-    `<div class="section-gap">${content}</div>` +
-    (items.length === PAGE && items.length > 0 ? pager(items.length) : "")
-  );
-}
-async function route(routing) {
-  if (routing) history.pushState(null, "", `#/${routing}`);
-  const [path, queryString] = location.hash.slice(1).split("?");
-  const [base, action] = (path || "").split("/");
-  current = base;
-  app.className = base;
-  if (base === "login" || base === "signup") document.body.classList.add("public");
-  else document.body.classList.remove("public");
-  document.querySelectorAll("main > *").forEach((x) => (x.style.display = "none"));
-  const title = document.title.split(" | ")[0];
-  document.title = `${title}${base === "" ? "" : " | "}${base === "404" ? "Page not found" : base === "login" ? "Log in" : base === "signup" ? "Create account" : base === "how-it-works" ? "How it works" : base === "support" ? "Support" : base.charAt(0).toUpperCase() + base.slice(1)}`;
-  try {
-    if (base === "" || base === "home") return landing();
-    if (base === "logout") return request("/logout", { method: "POST" }).then(() => location.reload());
-    if (base === "bag-drop-detail") {
-      const s = await request(`/bag-drops/${action}`);
-      dialog.innerHTML = `<div class="dialog-heading"><h2 id="dialog-title">Bottle bag drop-off details</h2><button class="close" data-action="close-dialog" aria-label="Close">×</button></div>${details(s)}<div class="form-actions"><button class="button secondary" data-action="close-dialog">Close</button></div>`;
-      dialog.showModal();
-      return;
+async function route(hash) {
+  const [base] = (hash || location.hash).slice(2).split("/");
+  document.body.classList.remove("logged-in", "logged-out");
+  if (base === "login") {
+    try {
+      await request("/me");
+      location.hash = "#/overview";
+    } catch (error) {
+      if (error.status === 401) authPage("login");
+      else throw error;
     }
-    if (base === "deposit-detail") {
-      const s = await request(`/collection-sessions/${action}`);
-      dialog.innerHTML = `<div class="dialog-heading"><h2 id="dialog-title">Bottle deposit details</h2><button class="close" data-action="close-dialog" aria-label="Close">×</button></div>${details(s)}<div class="form-actions"><button class="button secondary" data-action="close-dialog">Close</button></div>`;
-      dialog.showModal();
-      return;
-    }
-    if (base === "admin") {
-      const s = await request(`/admin/overview`);
-      return shell("Admin overview");
-    }
-    if (base === "admin/overview") {
-      const s = await request(`/admin/overview`);
-      return shell("Admin overview");
-    }
-    if (base === "admin/reviews") {
-      const s = await request(`/admin/reviews`);
-      dialog.innerHTML = `<div class="dialog-heading"><h2 id="dialog-title">Deposit reviews</h2><button class="close" data-action="close-dialog" aria-label="Close">×</button></div><div class="section-gap">${table(["Date", "Deposit", "Contents", "Status", ""], s.items.map((row) => `<tr><td>${e(date(row.created_at))}</td><td><strong>#${short(row.id)}</strong></td><td>${number(row.accepted_content_count)} accepted, ${number(row.rejected_content_count)} rejected</td><td>${badge(row.status)}</td><td><button class="link" data-action="deposit-detail" data-id="${row.id}">View ${icon("arrow")}</button></td></tr>`))}</div>`;
-      dialog.showModal();
-      return;
-    }
-    if (base === "admin/bag-drops") {
-      const s = await request(`/admin/bag-drops`);
-      return shell("Bag processing");
-    }
-    if (base === "admin/machines") {
-      const s = await request(`/admin/machines`);
-      return shell("Machines");
-    }
-    if (base === "admin/evacuations") {
-      const s = await request(`/admin/evacuations`);
-      return shell("Evacuations");
-    }
-    if (base === "admin/depots") {
-      const s = await request(`/admin/depots`);
-      return shell("Receiving depots");
-    }
-    if (base === "admin/support") {
-      const s = await request(`/admin/support`);
-      return shell("Support queue");
-    }
-    if (base === "admin/audit") {
-      const s = await request(`/admin/audit`);
-      return shell("Audit log");
-    }
-    if (base === "admin/settings") {
-      const s = await request(`/admin/settings`);
-      return shell("Staff & machines");
-    }
-    if (base === "login") {
-      const s = await request("/me");
-      if (s) location.hash = "#/overview";
-      else document.querySelector("main > #login").style.display = "block";
-    } else if (base === "signup") document.querySelector("main > #signup").style.display = "block";
-    else if (base === "how-it-works") document.querySelector("main > #how-it-works").style.display = "block";
-    else if (base === "support") document.querySelector("main > #support").style.display = "block";
-    else if (base === "404") document.querySelector("main > #404").style.display = "block";
-    else if (base === "overview") {
-      const s = await request("/me");
-      return shell("Overview");
-    } else if (base === "transactions") {
-      activeTab = "transactions";
-      return shell("Transactions");
-    } else if (base === "wallet") {
-      activeTab = "wallet";
-      return shell("Withdraw");
-    } else if (base === "notifications") {
-      activeTab = "notifications";
-      return shell("Notifications");
-    } else if (base === "account") {
-      activeTab = "account";
-      return shell("Account");
-    } else if (base === "bag-drop-start") return bagDropPrompt();
-    throw new Error("Page not found");
-  } catch (error) {
-    console.error(error);
-    document.querySelector("main > #404").style.display = "block";
+  } else if (base === "signup") authPage("signup");
+  else {
+    app.innerHTML = `<div class="splash">${bottle()}<h1>Welcome to Recy</h1><p>Sign in to continue</p><div class="splash-actions"><a class="button" href="#/login">Log in</a><a class="button secondary" href="#/signup">Create account</a></div></div>`;
   }
 }
-window.addEventListener("popstate", route);
 route();
