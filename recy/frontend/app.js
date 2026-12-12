@@ -282,9 +282,6 @@ function publicHeader() {
 }
 const publicFooter = () =>
   `<footer class="public-footer"><span>Recy · Make every bottle count.</span><span>All rewards in CAD · <a href="#/help">Help</a></span></footer>`;
-function welcome() {
-  app.innerHTML = `<main class="splash">${bottle()}<h1>Welcome to Recy</h1><p>Sign in to continue</p><div class="splash-actions"><a class="button" href="#/login">Log in</a><a class="button secondary" href="#/signup">Create account</a></div></main>`;
-}
 function signupConfirmation() {
   app.innerHTML = publicHeader() +
     `<main class="auth-layout"><section class="card"><h1>Check your email</h1><p class="intro">Confirm your email address, then log in to Recy.</p><div class="form-actions"><a class="button" href="#/login">Continue to log in</a><a class="link" href="#/verify">Enter a verification code</a></div></section></main>` +
@@ -1523,7 +1520,10 @@ async function route() {
     document.querySelector("#how-it-works")?.scrollIntoView();
     return;
   }
-  if (!current) welcome();
+  if (!current) {
+    landing();
+    window.scrollTo(0, 0);
+  }
   if (me === undefined) {
     sessionCheck ??= request("/me").catch(() => null);
     const session = await sessionCheck;

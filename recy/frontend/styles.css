@@ -934,30 +934,6 @@ dialog::backdrop {
   gap: 26px;
   font-size: 13px;
 }
-.splash {
-  min-height: 100vh;
-  min-height: 100svh;
-  padding: 32px 20px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 12px;
-  text-align: center;
-}
-.splash .bottle-art {
-  margin-bottom: 10px;
-}
-.splash p {
-  color: var(--muted);
-}
-.splash-actions {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 12px;
-  margin-top: 8px;
-}
 .landing {
   max-width: 1240px;
   margin: auto;
